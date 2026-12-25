@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Phase B1: Preserve gomobile-generated Go engine bindings and JNI callback bridge
+-keep class netmergeengine.** { *; }
+-keep interface netmergeengine.** { *; }
+-keep class go.** { *; }
+-keep interface go.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

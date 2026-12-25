@@ -185,3 +185,25 @@ sealed interface VpnCommandResult {
     data object AlreadyStopped : VpnCommandResult
     data class Failed(val message: String) : VpnCommandResult
 }
+
+/**
+ * Honest runtime status of the feature-flagged Phase B1 Go native engine foundation.
+ * Kept separate from [VpnEngineMetrics] so packet counters remain zero-distortion.
+ */
+data class GoEngineStatus(
+    val featureFlagEnabled: Boolean = false,
+    val nativeLibraryLoaded: Boolean = false,
+    val goEngineInitialized: Boolean = false,
+    val packetStackInitialized: Boolean = false,
+    val packetForwardingActive: Boolean = false,
+    val fallbackToKotlin: Boolean = false,
+    val activeBackendLabel: String = "Kotlin",
+    val engineVersion: String? = null,
+    val lastError: String? = null
+) {
+    val shouldDisplayCard: Boolean
+        get() = featureFlagEnabled ||
+            nativeLibraryLoaded ||
+            goEngineInitialized ||
+            fallbackToKotlin
+}

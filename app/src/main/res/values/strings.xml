@@ -588,4 +588,17 @@
     <string name="dashboard_no_failovers">No failover or health-degradation events recorded.</string>
     <string name="dashboard_active_conns_chip">%1$d active conns</string>
     <string name="dashboard_health_summary">%1$d healthy · %2$d degraded</string>
+
+    <!-- Phase B1: Honest Go Engine Foundation Status -->
+    <string name="go_engine_status_title">Go Engine Foundation (Phase B1)</string>
+    <string name="go_engine_backend_label">Active Backend: %1$s</string>
+    <string name="go_engine_stage_native">Native Library</string>
+    <string name="go_engine_stage_init">Go Engine Init</string>
+    <string name="go_engine_stage_stack">Packet Stack</string>
+    <string name="go_engine_stage_fwd">Forwarding Active</string>
+    <string name="go_engine_value_yes">Ready</string>
+    <string name="go_engine_value_no">Not Ready</string>
+    <string name="go_engine_value_inactive">Inactive</string>
+    <string name="go_engine_fallback_badge">Kotlin Fallback Active</string>
+    <string name="go_engine_version_label">Engine: %1$s</string>
 </resources>

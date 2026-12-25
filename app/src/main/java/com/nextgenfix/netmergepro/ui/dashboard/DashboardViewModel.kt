@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.nextgenfix.netmergepro.data.repository.NetworkRepository
 import com.nextgenfix.netmergepro.data.repository.PreferencesRepository
+import com.nextgenfix.netmergepro.model.GoEngineStatus
 import com.nextgenfix.netmergepro.model.LoadBalancingMode
 import com.nextgenfix.netmergepro.model.MergeEngineState
 import com.nextgenfix.netmergepro.model.NetworkInterfaceStatus
@@ -25,6 +26,7 @@ data class DashboardUiState(
     val engineState: MergeEngineState = MergeEngineState.PHASE1_UNAVAILABLE,
     val vpnState: VpnState = VpnState(),
     val vpnEngineMetrics: VpnEngineMetrics = VpnEngineMetrics(),
+    val goEngineStatus: GoEngineStatus = GoEngineStatus(),
     val preferredUpstreamType: NetworkType? = null,
     val trafficSummary: TrafficSummary = TrafficSummary(),
     val interfaces: List<NetworkInterfaceStatus> = NetworkType.entries.map {
@@ -54,14 +56,16 @@ class DashboardViewModel(
         ) { engineState, vpnState, metrics, preferredUpstream, summary ->
             VpnDashboardBundle(engineState, vpnState, metrics, preferredUpstream, summary)
         },
+        networkRepository.goEngineStatus,
         networkRepository.networkInterfaces,
         preferencesRepository.preferences,
         showPhaseOneDialog
-    ) { bundle, interfaces, prefs, dialogVisible ->
+    ) { bundle, goStatus, interfaces, prefs, dialogVisible ->
         DashboardUiState(
             engineState = bundle.engineState,
             vpnState = bundle.vpnState,
             vpnEngineMetrics = bundle.metrics,
+            goEngineStatus = goStatus,
             preferredUpstreamType = bundle.preferredUpstream,
             trafficSummary = bundle.summary,
             interfaces = interfaces,

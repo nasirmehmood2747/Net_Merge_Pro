@@ -9,8 +9,10 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.ServiceCompat
+import com.nextgenfix.netmergepro.BuildConfig
 import com.nextgenfix.netmergepro.NetMergeProApplication
 import com.nextgenfix.netmergepro.analytics.UsageAnalyticsTracker
+import com.nextgenfix.netmergepro.model.GoEngineStatus
 import com.nextgenfix.netmergepro.model.NetMergePreferences
 import com.nextgenfix.netmergepro.model.UpstreamNetworkSummary
 import com.nextgenfix.netmergepro.model.VpnStatus
@@ -28,6 +30,7 @@ import com.nextgenfix.netmergepro.vpn.engine.VpnForwardingEngine
 import com.nextgenfix.netmergepro.vpn.engine.VpnForwardingEngineContract
 import com.nextgenfix.netmergepro.vpn.engine.VpnLog
 import com.nextgenfix.netmergepro.vpn.engine.VpnMetricsTracker
+import com.nextgenfix.netmergepro.vpn.engine.go.GoEngineAdapter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,6 +69,7 @@ class NetworkVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var forwardingEngine: VpnForwardingEngineContract? = null
+    private var activeGoAdapter: GoEngineAdapter? = null
     private var activeConnectionManager: ConnectionManager? = null
     private var activeHistoryTracker: ConnectionHistoryTracker? = null
     private var activeAnalyticsTracker: UsageAnalyticsTracker? = null
@@ -129,6 +133,8 @@ class NetworkVpnService : VpnService() {
     internal var foregroundPromoter: ((VpnStatus, String?) -> Unit)? = null
     internal var upstreamProviderOverride: UpstreamNetworkProvider? = null
     internal var engineFactory: ((ParcelFileDescriptor, SocketProtector, UpstreamNetworkProvider) -> VpnForwardingEngineContract)? = null
+    internal var goEngineEnabledProvider: () -> Boolean = { BuildConfig.GO_ENGINE_ENABLED }
+    internal var goEngineAdapterFactory: ((ParcelFileDescriptor, SocketProtector, UpstreamNetworkProvider) -> GoEngineAdapter)? = null
 
     private fun vpnManager(): VpnManager {
         return (application as NetMergeProApplication).container.vpnManager
@@ -542,6 +548,11 @@ class NetworkVpnService : VpnService() {
 
         // 6. Initialize & start the forwarding engine; roll back TUN immediately on any failure.
         val protector = createSocketProtector()
+        if (!probeGoEngineFoundationIfEnabled(established, protector, upstreamProvider, manager)) {
+            // Stop/destroy occurred while the Go foundation probe was running.
+            safeClose(established)
+            return
+        }
         val engine = try {
             val factory = engineFactory
             if (factory != null) {
@@ -991,6 +1002,9 @@ class NetworkVpnService : VpnService() {
 
     override fun onDestroy() {
         VpnLog.i("NetworkVpnService.onDestroy()")
+        synchronized(serviceLock) {
+            isStopping = true
+        }
         teardownEngineAndTun()
         demoteForeground()
         serviceScope.cancel()
@@ -1028,6 +1042,7 @@ class NetworkVpnService : VpnService() {
         isTunActive = false
         lastLoggedUpstreamId = null
         val engine: VpnForwardingEngineContract?
+        val goAdapter: GoEngineAdapter?
         val descriptor: ParcelFileDescriptor?
         val historyTracker: ConnectionHistoryTracker?
         val analyticsTracker: UsageAnalyticsTracker?
@@ -1039,12 +1054,17 @@ class NetworkVpnService : VpnService() {
             activeHistoryTracker = null
             analyticsTracker = activeAnalyticsTracker
             activeAnalyticsTracker = null
+            goAdapter = activeGoAdapter
+            activeGoAdapter = null
             engine = forwardingEngine
             forwardingEngine = null
             descriptor = tunInterface
             tunInterface = null
         }
 
+        if (goAdapter != null) {
+            safeStopGoAdapter(goAdapter)
+        }
         if (engine != null) {
             safeStopEngine(engine)
         }
@@ -1053,6 +1073,140 @@ class NetworkVpnService : VpnService() {
         }
         flushHistoryNow(historyTracker)
         flushAnalyticsNow(analyticsTracker)
+    }
+
+    /**
+     * Phase B1 feature-flagged Go engine foundation probe.
+     * - When [goEngineEnabledProvider] returns `false` (default), skips Go completely and leaves
+     *   the existing Kotlin forwarding engine untouched.
+     * - When `true`, probes [GoEngineAdapter] using a duplicated FD (Kotlin retains ownership of
+     *   [established]), publishes honest 4-stage status, tears down/detaches the adapter, and falls
+     *   back safely to Kotlin forwarding unless `stop()`/`onDestroy()` occurred in-flight.
+     *
+     * @return `true` to continue starting the Kotlin forwarding engine, `false` if cancelled by teardown.
+     */
+    private fun probeGoEngineFoundationIfEnabled(
+        established: ParcelFileDescriptor,
+        protector: SocketProtector,
+        upstreamProvider: UpstreamNetworkProvider,
+        manager: VpnManager
+    ): Boolean {
+        if (!goEngineEnabledProvider()) {
+            manager.updateGoEngineStatus(
+                GoEngineStatus(
+                    featureFlagEnabled = false,
+                    nativeLibraryLoaded = false,
+                    goEngineInitialized = false,
+                    packetStackInitialized = false,
+                    packetForwardingActive = false,
+                    fallbackToKotlin = false,
+                    activeBackendLabel = "Kotlin"
+                )
+            )
+            return true
+        }
+
+        synchronized(serviceLock) {
+            if (isStopping) {
+                VpnLog.w("Stop requested before Go engine probe; aborting startup")
+                return false
+            }
+        }
+
+        val adapter = try {
+            val override = goEngineAdapterFactory
+            if (override != null) {
+                override(established, protector, upstreamProvider)
+            } else {
+                GoEngineAdapter(
+                    originalTunPfd = established,
+                    socketProtector = protector,
+                    upstreamProvider = upstreamProvider,
+                    networksSnapshotProvider = {
+                        try {
+                            networkManager().getAllActiveNetworks().map { it.detected }
+                        } catch (_: RuntimeException) {
+                            emptyList()
+                        }
+                    },
+                    preferencesProvider = { latestPreferences },
+                    mtu = TUN_MTU,
+                    onStatusChanged = { status ->
+                        manager.updateGoEngineStatus(status)
+                    }
+                )
+            }
+        } catch (t: Throwable) {
+            val msg = t.message ?: "Failed to create GoEngineAdapter."
+            VpnLog.w("Go engine adapter creation failed; falling back to Kotlin engine: $msg")
+            manager.updateGoEngineStatus(
+                GoEngineStatus(
+                    featureFlagEnabled = true,
+                    nativeLibraryLoaded = false,
+                    goEngineInitialized = false,
+                    packetStackInitialized = false,
+                    packetForwardingActive = false,
+                    fallbackToKotlin = true,
+                    activeBackendLabel = "Kotlin",
+                    lastError = msg
+                )
+            )
+            return synchronized(serviceLock) { !isStopping }
+        }
+
+        synchronized(serviceLock) {
+            if (isStopping) {
+                safeStopGoAdapter(adapter)
+                return false
+            }
+            activeGoAdapter = adapter
+        }
+
+        val result = try {
+            adapter.start()
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
+        val probedStatus = adapter.status.value
+        synchronized(serviceLock) {
+            if (activeGoAdapter === adapter) {
+                activeGoAdapter = null
+            }
+        }
+        safeStopGoAdapter(adapter)
+
+        val cancelledDuringProbe = synchronized(serviceLock) { isStopping }
+        if (cancelledDuringProbe) {
+            VpnLog.w("Stop/destroy requested during Go engine probe; skipping Kotlin fallback")
+            return false
+        }
+
+        val fallbackStatus = probedStatus.copy(
+            featureFlagEnabled = true,
+            packetStackInitialized = false,
+            packetForwardingActive = false,
+            fallbackToKotlin = true,
+            activeBackendLabel = "Kotlin",
+            lastError = probedStatus.lastError ?: result.exceptionOrNull()?.message
+        )
+        manager.updateGoEngineStatus(fallbackStatus)
+        VpnLog.i(
+            "Go engine Phase B1 probe complete | nativeLoaded=${fallbackStatus.nativeLibraryLoaded} " +
+                "goInitialized=${fallbackStatus.goEngineInitialized} " +
+                "stackInitialized=false forwardingActive=false fallback=Kotlin"
+        )
+        return true
+    }
+
+    private fun safeStopGoAdapter(adapter: GoEngineAdapter) {
+        try {
+            adapter.stop()
+        } catch (ex: RuntimeException) {
+            VpnLog.w("Error stopping GoEngineAdapter", ex)
+        } finally {
+            adapter.detachHost()
+        }
     }
 
     private fun safeStopEngine(engine: VpnForwardingEngineContract) {

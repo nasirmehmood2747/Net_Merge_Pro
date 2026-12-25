@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
 import com.nextgenfix.netmergepro.model.ActiveConnectionInfo
+import com.nextgenfix.netmergepro.model.GoEngineStatus
 import com.nextgenfix.netmergepro.model.NetworkType
 import com.nextgenfix.netmergepro.model.VpnCommandResult
 import com.nextgenfix.netmergepro.model.VpnEngineMetrics
@@ -48,6 +49,9 @@ class VpnManager(
     private val _liveAnalyticsSnapshot = MutableStateFlow<com.nextgenfix.netmergepro.model.UsageAnalyticsSnapshot?>(null)
     val liveAnalyticsSnapshot: StateFlow<com.nextgenfix.netmergepro.model.UsageAnalyticsSnapshot?> = _liveAnalyticsSnapshot.asStateFlow()
 
+    private val _goEngineStatus = MutableStateFlow(GoEngineStatus())
+    val goEngineStatus: StateFlow<GoEngineStatus> = _goEngineStatus.asStateFlow()
+
     @Volatile
     private var sessionCloser: ((String) -> Boolean)? = null
 
@@ -58,6 +62,10 @@ class VpnManager(
     internal fun updateEngineMetrics(metrics: VpnEngineMetrics) {
         val currentPref = _engineMetrics.value.preferredUpstreamType
         _engineMetrics.value = metrics.copy(preferredUpstreamType = currentPref)
+    }
+
+    internal fun updateGoEngineStatus(status: GoEngineStatus) {
+        _goEngineStatus.value = status
     }
 
     internal fun updateActiveConnections(connections: List<ActiveConnectionInfo>) {

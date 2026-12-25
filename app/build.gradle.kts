@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 plugins {
   alias(libs.plugins.android.application)
@@ -18,6 +20,12 @@ android {
     targetSdk = 37
     versionCode = 1
     versionName = "1.0.0"
+
+    buildConfigField("boolean", "GO_ENGINE_ENABLED", "false")
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -80,9 +88,110 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+// Phase B1: Optional Go/gVisor native engine AAR integration (arm64-v8a & x86_64).
+// Supports either:
+//  1) A single combined multi-ABI archive: app/libs/netmergeengine.aar
+//  2) Separate per-ABI gomobile archives: app/libs/netmergeengine-arm64-v8a.aar and/or
+//     app/libs/netmergeengine-x86_64.aar (deduplicates classes.jar and verifies SHA-256 parity).
+// No placeholder/fake AARs are created when Phase A1.4 artifacts are absent; runtime falls back cleanly.
+val goEngineLibsDir = layout.projectDirectory.dir("libs")
+val combinedGoEngineAar = goEngineLibsDir.file("netmergeengine.aar").asFile
+val arm64GoEngineAar = goEngineLibsDir.file("netmergeengine-arm64-v8a.aar").asFile
+val x8664GoEngineAar = goEngineLibsDir.file("netmergeengine-x86_64.aar").asFile
+val perAbiGoAars = buildList {
+  if (arm64GoEngineAar.isFile) add("arm64-v8a" to arm64GoEngineAar)
+  if (x8664GoEngineAar.isFile) add("x86_64" to x8664GoEngineAar)
+}
+
+val goEngineOutputDir = layout.buildDirectory.dir("generated/goEngine")
+val goEngineJniLibsDir = goEngineOutputDir.map { it.dir("jniLibs") }
+val goEngineClassesJar = goEngineOutputDir.map { it.file("classes/netmergeengine-classes.jar") }
+
+val unpackGoEngineAars = if (!combinedGoEngineAar.isFile && perAbiGoAars.isNotEmpty()) {
+  tasks.register("unpackNetMergeGoEngineAars") {
+    group = "build setup"
+    description = "Deduplicates classes.jar and merges per-ABI native libraries from Go engine AARs."
+    inputs.files(perAbiGoAars.map { it.second })
+    outputs.dir(goEngineJniLibsDir)
+    outputs.file(goEngineClassesJar)
+    doLast {
+      val jniRoot = goEngineJniLibsDir.get().asFile
+      val outJar = goEngineClassesJar.get().asFile
+      jniRoot.deleteRecursively()
+      jniRoot.mkdirs()
+      outJar.parentFile.mkdirs()
+
+      fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+          .digest(bytes)
+          .joinToString("") { "%02x".format(it) }
+
+      var referenceClassesHash: String? = null
+      var referenceAbi: String? = null
+      perAbiGoAars.forEach { (abi, aarFile) ->
+        ZipFile(aarFile).use { zip ->
+          val classesEntry = zip.getEntry("classes.jar")
+            ?: throw GradleException("Go engine AAR '${aarFile.name}' is missing classes.jar")
+          val classesBytes = zip.getInputStream(classesEntry).use { it.readBytes() }
+          val hash = sha256Hex(classesBytes)
+          if (referenceClassesHash == null) {
+            referenceClassesHash = hash
+            referenceAbi = abi
+            outJar.writeBytes(classesBytes)
+          } else if (referenceClassesHash != hash) {
+            throw GradleException(
+              "Go engine AAR classes.jar mismatch between $referenceAbi ($referenceClassesHash) and $abi ($hash)."
+            )
+          }
+
+          val abiPrefix = "jni/$abi/"
+          var copiedSo = false
+          val entries = zip.entries()
+          while (entries.hasMoreElements()) {
+            val entry = entries.nextElement()
+            if (!entry.isDirectory && entry.name.startsWith(abiPrefix) && entry.name.endsWith(".so")) {
+              val dest = File(jniRoot, entry.name.removePrefix("jni/"))
+              dest.parentFile.mkdirs()
+              zip.getInputStream(entry).use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+              }
+              copiedSo = true
+            }
+          }
+          if (!copiedSo) {
+            throw GradleException("Go engine AAR '${aarFile.name}' contained no .so under $abiPrefix")
+          }
+        }
+      }
+    }
+  }
+} else {
+  null
+}
+
+if (unpackGoEngineAars != null) {
+  android.sourceSets.named("main") {
+    jniLibs.directories.add(goEngineJniLibsDir.get().asFile.absolutePath)
+  }
+  tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(unpackGoEngineAars)
+  }
+}
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {
+  if (combinedGoEngineAar.isFile) {
+    logger.lifecycle("NetMergePro Go engine: using combined AAR ${combinedGoEngineAar.name}")
+    implementation(files(combinedGoEngineAar))
+  } else if (unpackGoEngineAars != null) {
+    logger.lifecycle(
+      "NetMergePro Go engine: merging per-ABI AARs ${perAbiGoAars.joinToString { "${it.first}:${it.second.name}" }}"
+    )
+    implementation(files(goEngineClassesJar) { builtBy(unpackGoEngineAars) })
+  } else {
+    logger.lifecycle("NetMergePro Go engine: no Phase A1.4 AARs found in app/libs/; building with reflective fallback.")
+  }
   implementation(platform(libs.androidx.compose.bom))
   // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)

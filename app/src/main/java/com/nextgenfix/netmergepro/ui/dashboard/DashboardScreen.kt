@@ -81,6 +81,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import com.nextgenfix.netmergepro.model.ConnectionState
 import com.nextgenfix.netmergepro.model.FailoverEvent
+import com.nextgenfix.netmergepro.model.GoEngineStatus
 import com.nextgenfix.netmergepro.model.NetworkHealthState
 import com.nextgenfix.netmergepro.ui.theme.NetMergeTheme
 import java.time.Instant
@@ -167,6 +168,12 @@ fun DashboardScreen(
                     onStartClick = onStartMerging,
                     onStopClick = onStopMerging
                 )
+            }
+
+            if (uiState.goEngineStatus.shouldDisplayCard) {
+                item {
+                    GoEngineStatusCard(status = uiState.goEngineStatus)
+                }
             }
 
             item {
@@ -955,6 +962,115 @@ private fun RecentFailoverEventsCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GoEngineStatusCard(status: GoEngineStatus) {
+    val colors = NetMergeTheme.colors
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("go_engine_status_card"),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, colors.cardBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(id = R.string.go_engine_status_title),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (status.fallbackToKotlin) {
+                    Text(
+                        text = stringResource(id = R.string.go_engine_fallback_badge),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.standby
+                    )
+                }
+            }
+            Text(
+                text = stringResource(id = R.string.go_engine_backend_label, status.activeBackendLabel),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            HorizontalDivider(color = colors.cardBorder, thickness = 1.dp)
+            GoEngineStageRow(
+                label = stringResource(id = R.string.go_engine_stage_native),
+                active = status.nativeLibraryLoaded,
+                activeText = stringResource(id = R.string.go_engine_value_yes),
+                inactiveText = stringResource(id = R.string.go_engine_value_no)
+            )
+            GoEngineStageRow(
+                label = stringResource(id = R.string.go_engine_stage_init),
+                active = status.goEngineInitialized,
+                activeText = stringResource(id = R.string.go_engine_value_yes),
+                inactiveText = stringResource(id = R.string.go_engine_value_no)
+            )
+            GoEngineStageRow(
+                label = stringResource(id = R.string.go_engine_stage_stack),
+                active = status.packetStackInitialized,
+                activeText = stringResource(id = R.string.go_engine_value_yes),
+                inactiveText = stringResource(id = R.string.go_engine_value_no)
+            )
+            GoEngineStageRow(
+                label = stringResource(id = R.string.go_engine_stage_fwd),
+                active = status.packetForwardingActive,
+                activeText = stringResource(id = R.string.go_engine_value_yes),
+                inactiveText = stringResource(id = R.string.go_engine_value_inactive)
+            )
+            status.engineVersion?.takeIf { it.isNotBlank() }?.let { version ->
+                Text(
+                    text = stringResource(id = R.string.go_engine_version_label, version),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            status.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoEngineStageRow(
+    label: String,
+    active: Boolean,
+    activeText: String,
+    inactiveText: String
+) {
+    val colors = NetMergeTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = if (active) activeText else inactiveText,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = if (active) colors.connected else MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

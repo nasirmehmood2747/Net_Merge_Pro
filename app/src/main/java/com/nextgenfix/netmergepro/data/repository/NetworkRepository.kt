@@ -1,6 +1,7 @@
 package com.nextgenfix.netmergepro.data.repository
 
 import android.content.Intent
+import com.nextgenfix.netmergepro.model.GoEngineStatus
 import com.nextgenfix.netmergepro.model.LoadBalancingMode
 import com.nextgenfix.netmergepro.model.MergeEngineState
 import com.nextgenfix.netmergepro.model.NetworkInterfaceStatus
@@ -37,6 +38,7 @@ interface NetworkRepository {
     val engineState: StateFlow<MergeEngineState>
     val vpnState: StateFlow<VpnState>
     val vpnEngineMetrics: StateFlow<VpnEngineMetrics>
+    val goEngineStatus: StateFlow<GoEngineStatus>
     val diagnosticReport: StateFlow<UpstreamDiagnosticReport>
     val preferredUpstreamType: StateFlow<NetworkType?>
     val trafficSummary: Flow<TrafficSummary>
@@ -74,6 +76,8 @@ class DefaultNetworkRepository(
     override val vpnState: StateFlow<VpnState> = vpnManager.vpnState
 
     override val vpnEngineMetrics: StateFlow<VpnEngineMetrics> = vpnManager.engineMetrics
+
+    override val goEngineStatus: StateFlow<GoEngineStatus> = vpnManager.goEngineStatus
 
     private val _diagnosticReport = MutableStateFlow(UpstreamDiagnosticReport())
     override val diagnosticReport: StateFlow<UpstreamDiagnosticReport> = _diagnosticReport.asStateFlow()
