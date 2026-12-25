@@ -1,0 +1,90 @@
+# NetMergePro Native Engine — `go/netmergeengine` (Phase A1.1 Foundation)
+
+> **Status:** Phase A1.1 foundation only. **Real VPN packet forwarding, TCP/UDP forwarding, DNS handling, multi-network routing, and single-flow bonding are NOT implemented.**
+> `gvisor_deps.go` contains blank compile-only imports behind `//go:build gvisor`; no gVisor runtime APIs are invoked yet.
+> The existing pure-Kotlin engine (`VpnForwardingEngine`) remains the active production engine in `com.nextgenfix.netmergepro`.
+> No `.aar` or `.so` artifact has been added to `app/libs/`.
+
+See [`DEPENDENCIES.md`](DEPENDENCIES.md) for exact pinned versions, verified commit SHAs, licenses, ABI targets, and compatibility limitations.
+
+## 1. Networking Architecture Decision: Direct gVisor Netstack vs. `tun2socks/v2`
+
+| Criterion | Direct `gvisor.dev/gvisor` Netstack (Chosen) | `github.com/xjasonlyu/tun2socks/v2` |
+| --- | --- | --- |
+| Primary design | Reusable L3/L4 user-space TCP/IP stack (`pkg/tcpip/stack`, `link/fdbased`, `adapters/gonet`) | TUN-to-proxy adapter (SOCKS5, HTTP, Shadowsocks, SSH) |
+| Direct multi-network routing | Natural fit: each new flow asks Kotlin `AllocateFlow()`, then dials directly with `ProtectAndBind(fd, networkId, isTcp)` | Requires bypassing or replacing proxy URI abstractions to dial per Android `Network` |
+| IPv4 / IPv6 / TCP / UDP | RFC-compliant netstack (window scaling, SACK, congestion control, IPv4+IPv6, fragmentation) | Uses gVisor underneath with extra proxy layers |
+| Footprint & licensing | Minimal **Apache-2.0** dependency (`gvisor.dev/gvisor`) | Larger transitive graph (MIT + Apache-2.0) |
+| Clean-room guarantee | 100% original design; zero code or binaries from `org.netmerge.android` | Clean-room possible, higher indirection |
+
+### Connection-Level Load Balancing vs. Single-Flow Bonding
+- **Supported target (Phase B+):** **Connection-level distribution** across Wi-Fi, Cellular, and Ethernet. Each new TCP 5-tuple or UDP session is pinned to one healthy physical `Network` for its entire lifetime.
+- **NOT supported without a remote relay:** **Single-flow aggregation / packet-level bonding.** Each physical Android interface has a separate IP address and NAT path. Remote servers reject packets for one TCP flow arriving from different source IPs. `NetworkPolicy.PinFlowsToNetwork` therefore rejects `false`.
+
+## 2. Package Structure & Honest Phase A1.1 API
+
+| File | Responsibility |
+| --- | --- |
+| `go.mod` | Go `1.24` module pinning `gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c` |
+| `contracts.go` | `gobind`-compatible `EngineConfig`, `FlowDecision`, `HostCallback`, error codes, `EngineInfo`, `MetricsSnapshot`, `ActiveConnectionInfo` (Go `int` maps to Java/Kotlin `long`) |
+| `policy.go` | `EngineConfig.Validate()`, `NetworkDescriptor`, `NetworkPolicy`, and thread-safe `PolicyStore` (`SetNetworks`, `SetNetworkPolicy`, VPN rejection, flow-pinning enforcement) |
+| `metrics.go` | Zero-initialized atomic `MetricsCollector` and deadlock-safe `SessionRegistry` |
+| `engine.go` | Thread-safe `Engine` lifecycle (`Start(config, callback)`, `Stop()`, `IsRunning()`, `SetNetworks`, `SetNetworkPolicy`, `CloseNetworkSessions`, `CloseSessionById`, `GetMetrics`, `GetActiveConnections`, `GetEngineInfo`) with concurrent-`Start` guard, callback cleanup on failure, panic isolation, and honest `ErrForwardingNotEnabled` |
+| `gvisor_deps.go` | `//go:build gvisor` blank compile-only import anchor for CI verification (no runtime gVisor calls yet) |
+| `engine_test.go` | Unit tests for config/network/policy validation, honest Phase A1.1 state, lifecycle, concurrent-`Start` guard, callback cleanup, panic isolation, JSON schema, and race safety |
+| `scripts/build_android_arm64.sh` | Reproducible `gomobile bind` script (no `gomobile init`, which would overwrite pinned `gobind`) producing separate per-ABI AARs |
+| `scripts/verify_elf_16k.sh` | Standalone ELF64 machine + `LOAD` segment 16 KB alignment checker with `--expect-abi` |
+| `DEPENDENCIES.md` | Exact versions, verified commit SHAs, licenses, ABI matrix, and toolchain status |
+
+## 3. Future Android / JNI Integration Design (Not Implemented in Phase A1.1)
+
+### 3.1 Go-to-Kotlin Callback Interface (`HostCallback`)
+All types cross `gomobile/gobind` as primitives (`int`, `int64`, `bool`, `string`, `error`, `*FlowDecision`):
+- `AllocateFlow(isTcp, isDns, srcIp, srcPort, dstIp, dstPort)` — Kotlin runs `ConnectionUidResolver`, `TrafficRuleEngine`, `NetworkScheduler`, `NetworkHealthMonitor`, and `resolveDnsTargetForBinding()`. Returns `FlowDecision`. **Fail-closed:** if `Allow == false`, `NetworkId == ""`, or an error occurs, Go drops/RSTs the flow without dialing.
+- `ReallocateExcluding(isTcp, isDns, dstIp, dstPort, excludedNetIdsCsv)` — single alternate healthy network lookup after stale `ENONET`.
+- `ProtectAndBind(fd, networkId, isTcp)` — executes `VpnService.protect()` then `Network.bindSocket()` and returns `ErrCodeOk (0)`, `ErrCodeProtectFailed`, `ErrCodeBindFailed`, or `ErrCodeNoNetwork`.
+- `OnFlowEstablished`, `OnFlowClosed`, `OnFlowFailed`, `OnDnsEvent`, `OnLog` — metadata-only telemetry (never payloads, URLs, DNS query names, or credentials).
+
+### 3.2 File Descriptor Ownership & Cleanup
+1. Kotlin retains ownership of the `ParcelFileDescriptor` from `VpnService.Builder.establish()`.
+2. In Phase B, Go **must** call `dupFd, err := syscall.Dup(config.TunFd)` immediately on `Start()` and pass only `dupFd` to `fdbased.New(...)`.
+3. Result: **single-owner cleanup** — Go closes `dupFd` in `Stop()`; Kotlin closes `ParcelFileDescriptor` during service teardown without double-closing.
+
+### 3.3 `VpnService.protect()` & `Network.bindSocket()` Requirements
+For every outbound TCP/UDP socket created in Go (`net.Dialer.Control` / `net.ListenConfig.Control`):
+1. Go invokes `HostCallback.ProtectAndBind(fd, decision.NetworkId, isTcp)`.
+2. Kotlin calls `vpnService.protect(fd)`. If `false`, increments `protectFailures` and returns `ErrCodeProtectFailed` (Go closes socket immediately).
+3. Kotlin checks `NetworkManager` / `ConnectivityManager.getNetworkCapabilities(network)` — refusing missing or `TRANSPORT_VPN` handles and returning `ErrCodeNoNetwork`.
+4. Kotlin wraps `fd` with **`ParcelFileDescriptor.fromFd(fd)`** (calls `dup()`, zero hidden APIs on API 29+), calls `network.bindSocket(pfd.fileDescriptor)`, and closes `pfd` in a `finally` block so Go keeps its original `fd`.
+
+### 3.4 Network Disappearance & Stale Binding Recovery
+- On Android `onLost()` or `UNHEALTHY` transitions, Kotlin calls `CloseNetworkSessions(networkId)` to tear down pinned flows immediately and updates `SetNetworks(...)` for diagnostics/state.
+- If `ProtectAndBind()` returns `ErrCodeNoNetwork` (e.g., Linux `ENONET` on a newly lost handle), Go invokes `ReallocateExcluding()` once, opens a fresh socket, and re-runs `ProtectAndBind()`. Never retry unboundedly and never dial unbound sockets.
+
+### 3.5 Thread Safety, Cancellation & Lifecycle Handling
+- **No locks across JNI upcalls:** Go never holds `Engine.mu`, `SessionRegistry.mu`, or `PolicyStore.mu` while invoking `HostCallback.*`.
+- **No re-entrant shutdown:** Kotlin callbacks must never call `Stop()` or `CloseNetworkSessions()` synchronously.
+- **Panic isolation:** Exported boundaries (`Start`, `Stop`) use `defer recover()` so Go panics never abort the JVM process.
+- **Idempotent teardown:** `Stop()` may be called repeatedly from any thread; Phase B shutdown order is `goEngine.Stop()` → `parcelFd.close()` → foreground notification removal.
+
+## 4. Build & CI Commands
+
+```bash
+# Install pinned gomobile and gobind (do NOT run `gomobile init`)
+go install golang.org/x/mobile/cmd/gomobile@923679eb55af436ea90c5ce1fb55abc7f7cdb0d7
+go install golang.org/x/mobile/cmd/gobind@923679eb55af436ea90c5ce1fb55abc7f7cdb0d7
+
+# Separate ARM64 (arm64-v8a) AAR
+cd go/netmergeengine
+go mod tidy && go mod verify
+TARGETS=android/arm64 AAR_NAME=netmergeengine-arm64-v8a.aar ./scripts/build_android_arm64.sh
+
+# Separate x86_64 AAR
+TARGETS=android/amd64 AAR_NAME=netmergeengine-x86_64.aar SKIP_GO_CHECKS=1 ./scripts/build_android_arm64.sh
+
+# Standalone 16 KB ELF + ABI verification
+./scripts/verify_elf_16k.sh --expect-abi arm64-v8a dist/netmergeengine-arm64-v8a.aar
+./scripts/verify_elf_16k.sh --expect-abi x86_64 dist/netmergeengine-x86_64.aar
+```
+
+GitHub Actions workflow: `.github/workflows/build-go-engine.yml` (runs `go mod tidy`, `go mod verify`, `go vet`, `go test -race`, `go build -tags gvisor`, builds **separate** ARM64 and `x86_64` AARs, verifies ELF64 machine + 16 KB `LOAD` alignment for each ABI, logs exact sizes and SHA-256 checksums, and uploads artifacts strictly on `success()`).

@@ -1,0 +1,6 @@
+{
+  "name": "NetMergePro",
+  "description": "Multi-network traffic management and monitoring console by NextGenFix.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
