@@ -167,6 +167,14 @@ func TestSetNetworksAndPolicyValidation(t *testing.T) {
 	if err := eng.SetNetworkPolicy(`{"schedulingMode":"BONDING","enabledTypes":["WIFI"],"pinFlowsToNetwork":true}`); !errors.Is(err, ErrInvalidSchedMode) {
 		t.Fatalf("expected ErrInvalidSchedMode, got %v", err)
 	}
+
+	var defPolicy NetworkPolicy
+	if err := json.Unmarshal([]byte(DefaultNetworkPolicyJSON()), &defPolicy); err != nil {
+		t.Fatalf("invalid DefaultNetworkPolicyJSON: %v", err)
+	}
+	if defPolicy.SchedulingMode != "BALANCED" || !defPolicy.PinFlowsToNetwork || len(defPolicy.EnabledTypes) != 3 {
+		t.Fatalf("unexpected default policy JSON: %+v", defPolicy)
+	}
 }
 
 func TestDefaultPhaseA1EngineReportsHonestUnimplementedState(t *testing.T) {

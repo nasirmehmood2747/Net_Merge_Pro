@@ -35,6 +35,8 @@ See [`DEPENDENCIES.md`](DEPENDENCIES.md) for exact pinned versions, verified com
 | `engine_test.go` | Unit tests for config/network/policy validation, honest Phase A1.1 state, lifecycle, concurrent-`Start` guard, callback cleanup, panic isolation, JSON schema, and race safety |
 | `scripts/build_android_arm64.sh` | Reproducible `gomobile bind` script (no `gomobile init`, which would overwrite pinned `gobind`) producing separate per-ABI AARs |
 | `scripts/verify_elf_16k.sh` | Standalone ELF64 machine + `LOAD` segment 16 KB alignment checker with `--expect-abi` |
+| `scripts/validate_java_api.sh` | Automated `gobind` Java API contract validator (required classes/methods, allowlisted skips, `javac` Android API check) |
+| `API_CONTRACT.md` | Complete exported API matrix (exposed to Java, internal-only allowlist, and not-implemented Phase B items) |
 | `DEPENDENCIES.md` | Exact versions, verified commit SHAs, licenses, ABI matrix, and toolchain status |
 
 ## 3. Future Android / JNI Integration Design (Not Implemented in Phase A1.1)

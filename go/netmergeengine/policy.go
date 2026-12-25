@@ -67,6 +67,8 @@ type NetworkPolicy struct {
 }
 
 // DefaultNetworkPolicy returns a conservative policy matching NetMergePro's Kotlin defaults.
+// Internal Go helper (skipped by gobind because it returns a value struct with slice/map fields).
+// Android/Java callers should use DefaultNetworkPolicyJSON().
 func DefaultNetworkPolicy() NetworkPolicy {
 	return NetworkPolicy{
 		SchedulingMode:    "BALANCED",
@@ -75,6 +77,16 @@ func DefaultNetworkPolicy() NetworkPolicy {
 		Priorities:        map[string]int{"ETHERNET": 1, "WIFI": 2, "MOBILE": 3},
 		PinFlowsToNetwork: true,
 	}
+}
+
+// DefaultNetworkPolicyJSON returns the canonical default scheduling policy as JSON.
+// Exposed to Android/Java via gomobile because DefaultNetworkPolicy() returns a value struct.
+func DefaultNetworkPolicyJSON() string {
+	data, err := json.Marshal(DefaultNetworkPolicy())
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
 }
 
 // Validate checks EngineConfig bounds and enum values without modifying global state.

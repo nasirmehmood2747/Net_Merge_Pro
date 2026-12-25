@@ -13,7 +13,7 @@ var (
 	ErrInvalidMtu           = errors.New("invalid MTU: must be between 576 and 9000")
 	ErrNilHostCallback      = errors.New("HostCallback must not be nil")
 	ErrAlreadyRunning       = errors.New("netmergeengine is already running")
-	ErrForwardingNotEnabled = errors.New("Phase A1.3 foundation only: real gVisor packet forwarding is not enabled yet")
+	ErrForwardingNotEnabled = errors.New("Phase A1.3.2 foundation only: real gVisor packet forwarding is not enabled yet")
 )
 
 // PacketStack abstracts the underlying user-space TCP/IP stack (gVisor in Phase B).
@@ -358,7 +358,7 @@ func GetActiveConnections() string {
 func GetEngineInfo() string {
 	info := EngineInfo{
 		Version:               PhaseVersion,
-		Phase:                 "Phase A1.3 (Foundation Only)",
+		Phase:                 "Phase A1.3.2 (Foundation Only)",
 		StackBackend:          "gvisor-netstack-planned",
 		ForwardingImplemented: false,
 		SupportsIpv6:          false,

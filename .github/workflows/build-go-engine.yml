@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase A1.3)
+name: Build Go NetMerge Engine (Phase A1.3.2)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   build-android-native:
-    name: Validate Go Engine, Bindings & Separate ABIs
+    name: Validate Go Engine, Java API Contract & Separate ABIs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -87,7 +87,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh
+          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh scripts/validate_java_api.sh
           rm -rf dist ci-diagnostics
           mkdir -p dist ci-diagnostics/gobind-java
 
@@ -127,7 +127,7 @@ jobs:
           set -euo pipefail
           go build -tags gvisor ./... 2>&1 | tee ci-diagnostics/gvisor-compile-only.log
 
-      - name: Preflight validate gobind and Java binding generation
+      - name: Generate gobind Java bindings and validate API contract
         shell: bash
         run: |
           set -euo pipefail
@@ -138,16 +138,8 @@ jobs:
           echo "=== Generated Java binding files ==="
           find "${TMP_BIND}/java" -type f | sort | tee ci-diagnostics/gobind-java-files.txt
           cp -R "${TMP_BIND}/java/." ci-diagnostics/gobind-java/
-          echo "=== Inspecting key generated Java classes ==="
-          test -f "${TMP_BIND}/java/netmergeengine/Netmergeengine.java"
-          test -f "${TMP_BIND}/java/netmergeengine/SessionRegistry.java"
-          test -f "${TMP_BIND}/java/netmergeengine/HostCallback.java"
-          echo "--- Netmergeengine.java public API ---"
-          grep -nE '^[[:space:]]*public ' "${TMP_BIND}/java/netmergeengine/Netmergeengine.java"
-          echo "--- SessionRegistry.java count methods ---"
-          grep -inE 'tcpcount|udpcount' "${TMP_BIND}/java/netmergeengine/SessionRegistry.java"
-          echo "--- HostCallback.java public API ---"
-          grep -nE '^[[:space:]]*public ' "${TMP_BIND}/java/netmergeengine/HostCallback.java"
+          echo "=== Validating Java API contract, skip allowlist & javac compilation ==="
+          ./scripts/validate_java_api.sh --require-javac --android-api "${ANDROID_API}" ci-diagnostics/gobind-java 2>&1 | tee ci-diagnostics/java-api-contract.log
 
       - name: Build ARM64 AAR (arm64-v8a) and verify 16 KB ELF alignment
         shell: bash
@@ -189,18 +181,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.3-diagnostics
+          name: netmergeengine-phase-a1.3.2-diagnostics
           if-no-files-found: warn
           path: |
             go/netmergeengine/go.sum
             go/netmergeengine/go.mod
             go/netmergeengine/ci-diagnostics/
 
-      - name: Upload verified Phase A1.3 AAR artifacts (only on full success)
+      - name: Upload verified Phase A1.3.2 AAR artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.3-artifacts
+          name: netmergeengine-phase-a1.3.2-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar
