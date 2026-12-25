@@ -153,6 +153,9 @@ func TestSetNetworksAndPolicyValidation(t *testing.T) {
 	if err := eng.SetNetworks(`[{"networkId":"bad","networkType":"BLUETOOTH"}]`); !errors.Is(err, ErrInvalidNetworkJson) {
 		t.Fatalf("expected invalid networkType error, got %v", err)
 	}
+	if err := eng.SetNetworks(`null`); !errors.Is(err, ErrInvalidNetworkJson) {
+		t.Fatalf("expected null network payload rejected, got %v", err)
+	}
 	if err := eng.SetNetworks(`[]`); err != nil {
 		t.Fatalf("expected empty network list to clear cleanly, got %v", err)
 	}
@@ -394,4 +397,112 @@ func TestStartFailureClearsCallbackAndConcurrentStartRejected(t *testing.T) {
 		t.Fatalf("expected callback=nil and starting=false after failed Start (callbackCleared=%v startingCleared=%v)", callbackCleared, startingCleared)
 	}
 }
+
+func TestStopCancelsInFlightStartWithoutResurrection(t *testing.T) {
+	cb := &fakeCallback{}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fs := &fakeStack{forwardingLive: true}
+
+	eng := NewEngine(func(EngineConfig, HostCallback, *MetricsCollector, *SessionRegistry, *PolicyStore) (PacketStack, error) {
+		close(entered)
+		<-release
+		return fs, nil
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- eng.Start(DefaultEngineConfig(31), cb)
+	}()
+
+	<-entered
+	eng.Stop()
+	close(release)
+
+	err := <-errCh
+	if err == nil || !strings.Contains(err.Error(), "cancelled by concurrent Stop") {
+		t.Fatalf("expected concurrent Stop cancellation error, got %v", err)
+	}
+	if eng.IsRunning() {
+		t.Fatalf("engine must not resurrect to running after Stop cancelled in-flight Start")
+	}
+	if fs.stoppedCount.Load() != 1 {
+		t.Fatalf("expected newly constructed stack stopped exactly once, got %d", fs.stoppedCount.Load())
+	}
+
+	eng.mu.Lock()
+	callbackCleared := eng.callback == nil
+	startingCleared := !eng.starting
+	stackCleared := eng.stack == nil
+	eng.mu.Unlock()
+	if !callbackCleared || !startingCleared || !stackCleared {
+		t.Fatalf("expected clean state after cancelled Start (cb=%v starting=%v stack=%v)", callbackCleared, startingCleared, stackCleared)
+	}
+}
+
+func TestSessionClosePanicIsolationAndRepeatedStartStop(t *testing.T) {
+	cb := &fakeCallback{}
+	var reg *SessionRegistry
+	eng := NewEngine(func(_ EngineConfig, _ HostCallback, _ *MetricsCollector, sessions *SessionRegistry, _ *PolicyStore) (PacketStack, error) {
+		reg = sessions
+		return &fakeStack{forwardingLive: true}, nil
+	})
+
+	for cycle := 0; cycle < 3; cycle++ {
+		if err := eng.Start(DefaultEngineConfig(32+cycle), cb); err != nil {
+			t.Fatalf("cycle %d Start failed: %v", cycle, err)
+		}
+		var closedCount atomic.Int32
+		reg.Register(ActiveConnectionInfo{SessionId: "s-panic", Protocol: "TCP", NetworkId: "net-1"}, func() {
+			panic("close-boom")
+		})
+		reg.Register(ActiveConnectionInfo{SessionId: "s-ok", Protocol: "UDP", NetworkId: "net-1"}, func() {
+			closedCount.Add(1)
+		})
+		if n := reg.CloseAll(); n != 2 {
+			t.Fatalf("cycle %d expected CloseAll=2, got %d", cycle, n)
+		}
+		if closedCount.Load() != 1 {
+			t.Fatalf("cycle %d expected remaining session closed despite sibling panic, got %d", cycle, closedCount.Load())
+		}
+		eng.Stop()
+		eng.Stop()
+		if eng.IsRunning() {
+			t.Fatalf("cycle %d engine must report stopped", cycle)
+		}
+	}
+}
+
+type panicCloseStack struct {
+	fakeStack
+}
+
+func (p *panicCloseStack) CloseNetworkSessions(string) int {
+	panic("close-net-boom")
+}
+
+func (p *panicCloseStack) CloseSessionById(string) bool {
+	panic("close-sess-boom")
+}
+
+func TestCloseCallsIsolateStackPanics(t *testing.T) {
+	cb := &fakeCallback{}
+	eng := NewEngine(func(EngineConfig, HostCallback, *MetricsCollector, *SessionRegistry, *PolicyStore) (PacketStack, error) {
+		return &panicCloseStack{fakeStack: fakeStack{forwardingLive: true}}, nil
+	})
+	if err := eng.Start(DefaultEngineConfig(40), cb); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	_ = eng.CloseNetworkSessions("net-wifi")
+	_ = eng.CloseSessionById("sess-1")
+	eng.Stop()
+	var snap MetricsSnapshot
+	if err := json.Unmarshal([]byte(eng.GetMetrics()), &snap); err != nil {
+		t.Fatalf("invalid metrics JSON: %v", err)
+	}
+	if snap.EngineErrors < 2 {
+		t.Fatalf("expected >=2 recorded engine errors from recovered close panics, got %d", snap.EngineErrors)
+	}
+}
+
 

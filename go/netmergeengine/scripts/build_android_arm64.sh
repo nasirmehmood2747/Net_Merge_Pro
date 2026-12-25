@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible Android AAR build script for NetMergePro's standalone Go engine (Phase A1.1).
+# Reproducible Android AAR build script for NetMergePro's standalone Go engine (Phase A1.4).
 # Does NOT copy output into app/libs/ automatically so unverified artifacts never enter runtime builds.
 #
 # IMPORTANT: Do NOT run `gomobile init` when using a pinned golang.org/x/mobile commit!
@@ -129,8 +129,13 @@ echo "=== Verifying 16 KB ELF LOAD alignment and ABI layout (${TARGETS}) ==="
 echo "=== Recording AAR size and SHA-256 checksum ==="
 AAR_BYTES="$(stat -c%s "${OUT_DIR}/${AAR_NAME}" 2>/dev/null || wc -c < "${OUT_DIR}/${AAR_NAME}" | tr -d ' ')"
 echo "Artifact size: ${AAR_NAME} = ${AAR_BYTES} bytes"
-(cd "${OUT_DIR}" && sha256sum "${AAR_NAME}" >> SHA256SUMS.txt)
+NEW_SUM="$(cd "${OUT_DIR}" && sha256sum "${AAR_NAME}")"
+if [[ -f "${OUT_DIR}/SHA256SUMS.txt" ]]; then
+  grep -vE "[[:space:]]${AAR_NAME}\$" "${OUT_DIR}/SHA256SUMS.txt" > "${OUT_DIR}/SHA256SUMS.txt.tmp" || true
+  mv "${OUT_DIR}/SHA256SUMS.txt.tmp" "${OUT_DIR}/SHA256SUMS.txt"
+fi
+echo "${NEW_SUM}" >> "${OUT_DIR}/SHA256SUMS.txt"
 cat "${OUT_DIR}/SHA256SUMS.txt"
 
 echo "Build complete: ${OUT_DIR}/${AAR_NAME}"
-echo "NOTE: Phase A1.1 artifact is NOT wired into app/libs/ until Phase B integration and device verification."
+echo "NOTE: Phase A1.4 artifact is NOT wired into app/libs/ until Phase B integration and device verification."

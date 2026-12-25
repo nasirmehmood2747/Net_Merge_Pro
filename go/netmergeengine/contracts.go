@@ -21,8 +21,12 @@ const (
 	DefaultMTU = 1500
 	MaxMTU     = 9000
 
+	// ApiContractVersion identifies the frozen public Android/Java API contract.
+	// Changing any exported Java class, method signature, or JSON field requires bumping this version.
+	// (Unexported constant note: kept in docs/validator rather than adding a new Java constant.)
+
 	// PhaseVersion identifies the current native module contract revision.
-	PhaseVersion = "phase-a1.3.2-foundation-0.2.3"
+	PhaseVersion = "phase-a1.4-foundation-1.0.0"
 )
 
 // EngineConfig carries validated startup parameters across the gomobile/JNI boundary.

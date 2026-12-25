@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated gomobile Java API contract validator for go/netmergeengine (Phase A1.3.2).
+# Frozen Gomobile Java API Contract Validator — go/netmergeengine (Phase A1.4, Contract v1.0.0).
 #
 # Checks:
-#   1. All expected Java binding classes exist under <gobind-java-dir>.
-#   2. Every required Android-facing public method exists in the generated Java API.
+#   1. Exact expected set of Java binding classes exist under <gobind-java-dir>/netmergeengine.
+#   2. Every frozen Android-facing public method matches exact return type, name, and parameter types
+#      (parameter names and `throws` clauses are ignored to remain resilient to gobind formatting).
 #   3. Every `// skipped (constructor|function|method|field|variable|const) ...` comment
 #      in the generated Java files matches the explicit internal-only allowlist.
-#      Any unexplained or newly skipped API fails the check immediately.
-#   4. Optionally compiles all generated Java sources against Android API android.jar
+#   4. Compiles all generated Java sources against Android API android.jar
 #      with `-source 1.8 -target 1.8` (mandatory when --require-javac is passed).
+#
+# Incompatible changes to any class, signature, or skipped symbol fail CI immediately
+# and require an explicit contract version bump in API_CONTRACT.md, contracts.go, and this script.
 #
 # Usage:
 #   ./scripts/validate_java_api.sh [--require-javac] [--android-api 29] <gobind-java-dir>
 
+CONTRACT_VERSION="1.0.0"
 REQUIRE_JAVAC=0
 ANDROID_API="${ANDROID_API:-29}"
 JAVA_DIR=""
@@ -57,16 +61,19 @@ if [[ -z "$JAVA_DIR" || ! -d "$JAVA_DIR" ]]; then
   exit 2
 fi
 
-python3 - "$JAVA_DIR" <<'PY'
+python3 - "$JAVA_DIR" "$CONTRACT_VERSION" <<'PY'
 import os, re, sys
 
 java_dir = sys.argv[1]
+contract_version = sys.argv[2]
 pkg_dir = os.path.join(java_dir, "netmergeengine")
 if not os.path.isdir(pkg_dir):
     print(f"ERROR: Missing generated package directory: {pkg_dir}", file=sys.stderr)
     sys.exit(1)
 
-REQUIRED_CLASSES = [
+print(f"=== Validating Frozen Gomobile Java API Contract v{contract_version} ===")
+
+REQUIRED_CLASSES = {
     "Netmergeengine.java",
     "EngineConfig.java",
     "FlowDecision.java",
@@ -81,88 +88,90 @@ REQUIRED_CLASSES = [
     "ActiveConnectionInfo.java",
     "NetworkDescriptor.java",
     "NetworkPolicy.java",
-]
+}
 
-REQUIRED_METHODS = {
+# Frozen public method signatures:
+# class_file -> list of (return_type, method_name, [param_type_1, param_type_2, ...])
+# Note: Go `int` and `int64` both map to Java `long` under gobind.
+FROZEN_SIGNATURES = {
     "Netmergeengine.java": [
-        "start",
-        "stop",
-        "isRunning",
-        "setNetworks",
-        "setNetworkPolicy",
-        "getConfiguredNetworks",
-        "getNetworkPolicy",
-        "defaultNetworkPolicyJSON",
-        "defaultEngineConfig",
-        "closeNetworkSessions",
-        "closeSessionById",
-        "getMetrics",
-        "getActiveConnections",
-        "getEngineInfo",
+        ("void", "start", ["EngineConfig", "HostCallback"]),
+        ("void", "stop", []),
+        ("boolean", "isRunning", []),
+        ("void", "setNetworks", ["String"]),
+        ("void", "setNetworkPolicy", ["String"]),
+        ("String", "getConfiguredNetworks", []),
+        ("String", "getNetworkPolicy", []),
+        ("String", "defaultNetworkPolicyJSON", []),
+        ("EngineConfig", "defaultEngineConfig", ["long"]),
+        ("long", "closeNetworkSessions", ["String"]),
+        ("boolean", "closeSessionById", ["String"]),
+        ("String", "getMetrics", []),
+        ("String", "getActiveConnections", []),
+        ("String", "getEngineInfo", []),
     ],
     "HostCallback.java": [
-        "allocateFlow",
-        "reallocateExcluding",
-        "protectAndBind",
-        "onFlowEstablished",
-        "onFlowClosed",
-        "onFlowFailed",
-        "onDnsEvent",
-        "onLog",
+        ("FlowDecision", "allocateFlow", ["boolean", "boolean", "String", "long", "String", "long"]),
+        ("FlowDecision", "reallocateExcluding", ["boolean", "boolean", "String", "long", "String"]),
+        ("long", "protectAndBind", ["long", "String", "boolean"]),
+        ("void", "onFlowEstablished", ["String", "String"]),
+        ("void", "onFlowClosed", ["String", "String", "String", "String", "long", "long"]),
+        ("void", "onFlowFailed", ["String", "String", "String"]),
+        ("void", "onDnsEvent", ["String", "String"]),
+        ("void", "onLog", ["String", "String"]),
     ],
     "Engine.java": [
-        "start",
-        "stop",
-        "isRunning",
-        "setNetworks",
-        "setNetworkPolicy",
-        "getConfiguredNetworks",
-        "getNetworkPolicy",
-        "closeNetworkSessions",
-        "closeSessionById",
-        "getMetrics",
-        "getActiveConnections",
+        ("void", "start", ["EngineConfig", "HostCallback"]),
+        ("void", "stop", []),
+        ("boolean", "isRunning", []),
+        ("void", "setNetworks", ["String"]),
+        ("void", "setNetworkPolicy", ["String"]),
+        ("String", "getConfiguredNetworks", []),
+        ("String", "getNetworkPolicy", []),
+        ("long", "closeNetworkSessions", ["String"]),
+        ("boolean", "closeSessionById", ["String"]),
+        ("String", "getMetrics", []),
+        ("String", "getActiveConnections", []),
     ],
     "SessionRegistry.java": [
-        "tcpCount",
-        "udpCount",
-        "snapshotJSON",
-        "closeById",
-        "closeByNetwork",
-        "closeAll",
-        "unregister",
+        ("long", "tcpCount", []),
+        ("long", "udpCount", []),
+        ("String", "snapshotJSON", []),
+        ("boolean", "closeById", ["String"]),
+        ("long", "closeByNetwork", ["String"]),
+        ("long", "closeAll", []),
+        ("void", "unregister", ["String"]),
     ],
     "MetricsCollector.java": [
-        "reset",
-        "setRunning",
-        "setActiveCounts",
-        "recordProtectFailure",
-        "recordBindFailure",
-        "recordEngineError",
-        "setLastError",
-        "snapshotJSON",
+        ("void", "reset", ["boolean"]),
+        ("void", "setRunning", ["boolean"]),
+        ("void", "setActiveCounts", ["long", "long"]),
+        ("void", "recordProtectFailure", []),
+        ("void", "recordBindFailure", []),
+        ("void", "recordEngineError", ["String"]),
+        ("void", "setLastError", ["String"]),
+        ("String", "snapshotJSON", []),
     ],
     "PolicyStore.java": [
-        "setNetworks",
-        "setPolicy",
-        "networksJSON",
-        "policyJSON",
-        "clear",
+        ("void", "setNetworks", ["String"]),
+        ("void", "setPolicy", ["String"]),
+        ("String", "networksJSON", []),
+        ("String", "policyJSON", []),
+        ("void", "clear", []),
     ],
     "PacketStack.java": [
-        "start",
-        "stop",
-        "closeNetworkSessions",
-        "closeSessionById",
-        "isForwardingImplemented",
+        ("void", "start", []),
+        ("void", "stop", []),
+        ("long", "closeNetworkSessions", ["String"]),
+        ("boolean", "closeSessionById", ["String"]),
+        ("boolean", "isForwardingImplemented", []),
     ],
     "EngineConfig.java": [
-        "validate",
+        ("void", "validate", []),
     ],
 }
 
 # Explicit allowlist of intentionally internal-only / JSON-wrapped Go symbols.
-# Format: (kind, symbol_name) -> justification
 ALLOWLISTED_SKIPS = {
     ("constructor", "Engine.NewEngine"): "internal Go factory seam taking PacketStackFactory func",
     ("function", "NewEngine"): "internal Go factory seam taking PacketStackFactory func",
@@ -177,32 +186,74 @@ ALLOWLISTED_SKIPS = {
     ("field", "NetworkPolicy.Priorities"): "map[string]int; full JSON via setNetworkPolicy/getNetworkPolicy/defaultNetworkPolicyJSON",
 }
 
+def strip_comments(src):
+    return re.sub(r"//.*?$|/\*.*?\*/", "", src, flags=re.S | re.M)
+
+def normalize_type(tok):
+    # Strip annotations/final and collapse package prefixes (e.g. java.lang.String -> String)
+    tok = re.sub(r"@\w+\s*", "", tok).strip()
+    tok = re.sub(r"\bfinal\s+", "", tok).strip()
+    tok = tok.split(".")[-1].strip()
+    return tok
+
+def extract_public_methods(src):
+    clean = strip_comments(src)
+    methods = {}
+    pat = re.compile(
+        r"\bpublic\s+(?:(?:static|final|abstract|native|synchronized)\s+)*"
+        r"([\w.<>\[\]]+)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)",
+        re.M,
+    )
+    for m in pat.finditer(clean):
+        ret_type = normalize_type(m.group(1))
+        name = m.group(2)
+        raw_params = m.group(3).strip()
+        param_types = []
+        if raw_params:
+            for part in raw_params.split(","):
+                tokens = [t for t in part.strip().split() if t and not t.startswith("@") and t != "final"]
+                if tokens:
+                    param_types.append(normalize_type(tokens[0]))
+        methods.setdefault(name, []).append((ret_type, param_types))
+    return methods
+
 errors = []
 
-print("=== 1. Checking required Java classes ===")
-for cls in REQUIRED_CLASSES:
-    p = os.path.join(pkg_dir, cls)
-    if os.path.isfile(p):
+print("=== 1. Checking exact Java binding class set ===")
+actual_classes = {f for f in os.listdir(pkg_dir) if f.endswith(".java")}
+for cls in sorted(REQUIRED_CLASSES):
+    if cls in actual_classes:
         print(f"  OK: {cls}")
     else:
         print(f"  FAIL: missing {cls}", file=sys.stderr)
         errors.append(f"Missing class: {cls}")
 
-print("=== 2. Checking required Android-facing Java methods ===")
-for cls, methods in REQUIRED_METHODS.items():
+extra_classes = sorted(actual_classes - REQUIRED_CLASSES)
+for cls in extra_classes:
+    print(f"  FAIL: unexpected extra class in frozen contract: {cls}", file=sys.stderr)
+    errors.append(f"Unexpected extra class: {cls}")
+
+print("=== 2. Checking frozen method signatures (return type + parameter types) ===")
+for cls, specs in FROZEN_SIGNATURES.items():
     p = os.path.join(pkg_dir, cls)
     if not os.path.isfile(p):
         continue
     with open(p, "r", encoding="utf-8") as f:
-        src = f.read()
-    for m in methods:
-        # Match public [static|final|abstract|native]* <return> <method>(
-        pat = rf"^\s*public\s+(?:(?:static|final|abstract|native)\s+)*[\w.<>\[\]]+\s+{re.escape(m)}\s*\("
-        if re.search(pat, src, re.M):
-            print(f"  OK: {cls}.{m}()")
+        found = extract_public_methods(f.read())
+    for ret_expected, name, params_expected in specs:
+        candidates = found.get(name, [])
+        expected_sig = f"{ret_expected} {name}({', '.join(params_expected)})"
+        if (ret_expected, params_expected) in candidates:
+            print(f"  OK: {cls}: {expected_sig}")
+        elif candidates:
+            actual_str = "; ".join(f"{r} {name}({', '.join(ps)})" for r, ps in candidates)
+            msg = f"Signature mismatch in {cls}: expected `{expected_sig}`, found `{actual_str}`"
+            print(f"  FAIL: {msg}", file=sys.stderr)
+            errors.append(msg)
         else:
-            print(f"  FAIL: missing public method {cls}.{m}()", file=sys.stderr)
-            errors.append(f"Missing method: {cls}.{m}()")
+            msg = f"Missing frozen method in {cls}: `{expected_sig}`"
+            print(f"  FAIL: {msg}", file=sys.stderr)
+            errors.append(msg)
 
 print("=== 3. Auditing all `// skipped ...` warnings against allowlist ===")
 skip_re = re.compile(r"//\s*skipped\s+(constructor|function|method|field|variable|const)\s+([A-Za-z0-9_.]+)")
@@ -235,10 +286,10 @@ for root, _, files in sorted(os.walk(java_dir)):
 print(f"Allowlisted skips observed: {len(seen_skips)} | Unexpected skips: {len(unexpected_skips)}")
 
 if errors:
-    print(f"Java API contract validation FAILED ({len(errors)} issue(s)).", file=sys.stderr)
+    print(f"Frozen API Contract v{contract_version} validation FAILED ({len(errors)} issue(s)).", file=sys.stderr)
     sys.exit(1)
 
-print("Java API contract validation PASSED.")
+print(f"Frozen API Contract v{contract_version} validation PASSED.")
 PY
 
 echo "=== 4. Compiling generated Java bindings against Android API ${ANDROID_API} ==="

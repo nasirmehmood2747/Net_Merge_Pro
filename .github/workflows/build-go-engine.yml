@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase A1.3.2)
+name: Build Go NetMerge Engine (Phase A1.4)
 
 on:
   workflow_dispatch:
@@ -87,19 +87,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh scripts/validate_java_api.sh
+          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh scripts/validate_java_api.sh scripts/generate_dependency_report.sh
           rm -rf dist ci-diagnostics
           mkdir -p dist ci-diagnostics/gobind-java
 
-      - name: Verify Go dependencies (go mod tidy, verify & mobile/bind resolution)
+      - name: Verify Go dependencies (strict go.sum check when committed)
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f go.sum ]]; then
-            echo "::warning::go/netmergeengine/go.sum is missing in the repo; generating via go mod tidy. Download go.sum from the diagnostic/success artifact and commit it."
+          if [[ -f go.sum ]]; then
+            echo "go.sum present: enforcing non-mutating go mod verify and go mod tidy -diff."
+            go mod verify
+            go mod tidy -diff
+          else
+            echo "::warning::go/netmergeengine/go.sum is missing in the repo; generating via go mod tidy for artifact recovery. Commit go.sum to enable strict non-mutating verification."
+            go mod tidy
+            go mod verify
           fi
-          go mod tidy
-          go mod verify
           go env > ci-diagnostics/go-env.txt
           go list -m all > ci-diagnostics/go-modules.txt
           echo "=== Verifying pinned module versions ==="
@@ -109,17 +113,23 @@ jobs:
           go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind | tee ci-diagnostics/mobile-bind-paths.txt
           go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind/java | tee -a ci-diagnostics/mobile-bind-paths.txt
 
-      - name: Run go vet
+      - name: Run go test
         shell: bash
         run: |
           set -euo pipefail
-          go vet ./... 2>&1 | tee ci-diagnostics/go-vet.log
+          go test -v ./... 2>&1 | tee ci-diagnostics/go-test.log
 
       - name: Run go test -race
         shell: bash
         run: |
           set -euo pipefail
           go test -race -v ./... 2>&1 | tee ci-diagnostics/go-test-race.log
+
+      - name: Run go vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./... 2>&1 | tee ci-diagnostics/go-vet.log
 
       - name: Verify gVisor compile-only dependency graph (-tags gvisor)
         shell: bash
@@ -165,6 +175,12 @@ jobs:
           set -euo pipefail
           ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-x86_64.log
 
+      - name: Generate dependency, license, and native-library linkage report
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/generate_dependency_report.sh --out-dir ci-diagnostics --aar-dir dist
+
       - name: Summarize verified AAR sizes and SHA-256 checksums
         shell: bash
         run: |
@@ -181,21 +197,25 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.3.2-diagnostics
+          name: netmergeengine-phase-a1.4-diagnostics
           if-no-files-found: warn
           path: |
             go/netmergeengine/go.sum
             go/netmergeengine/go.mod
             go/netmergeengine/ci-diagnostics/
 
-      - name: Upload verified Phase A1.3.2 AAR artifacts (only on full success)
+      - name: Upload verified Phase A1.4 release artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.3.2-artifacts
+          name: netmergeengine-phase-a1.4-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar
             go/netmergeengine/dist/netmergeengine-x86_64.aar
             go/netmergeengine/dist/SHA256SUMS.txt
             go/netmergeengine/go.sum
+            go/netmergeengine/API_CONTRACT.md
+            go/netmergeengine/DEPENDENCIES.md
+            go/netmergeengine/REPRODUCIBILITY.md
+            go/netmergeengine/ci-diagnostics/dependency-report.txt

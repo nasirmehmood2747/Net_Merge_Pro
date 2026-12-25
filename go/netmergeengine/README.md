@@ -1,11 +1,11 @@
-# NetMergePro Native Engine — `go/netmergeengine` (Phase A1.1 Foundation)
+# NetMergePro Native Engine — `go/netmergeengine` (Phase A1.4 Foundation — API Contract v1.0.0 Frozen)
 
-> **Status:** Phase A1.1 foundation only. **Real VPN packet forwarding, TCP/UDP forwarding, DNS handling, multi-network routing, and single-flow bonding are NOT implemented.**
-> `gvisor_deps.go` contains blank compile-only imports behind `//go:build gvisor`; no gVisor runtime APIs are invoked yet.
+> **Status:** Phase A1.4 foundation only (API Contract `1.0.0` frozen). **Real VPN packet forwarding, TCP/UDP forwarding, DNS handling, multi-network routing, and single-flow bonding are NOT implemented.**
+> `gvisor_deps.go` contains blank compile-only imports behind `//go:build gvisor`; no gVisor packages are linked into default Android AARs yet.
 > The existing pure-Kotlin engine (`VpnForwardingEngine`) remains the active production engine in `com.nextgenfix.netmergepro`.
 > No `.aar` or `.so` artifact has been added to `app/libs/`.
 
-See [`DEPENDENCIES.md`](DEPENDENCIES.md) for exact pinned versions, verified commit SHAs, licenses, ABI targets, and compatibility limitations.
+See [`API_CONTRACT.md`](API_CONTRACT.md), [`DEPENDENCIES.md`](DEPENDENCIES.md), and [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md).
 
 ## 1. Networking Architecture Decision: Direct gVisor Netstack vs. `tun2socks/v2`
 
@@ -21,25 +21,27 @@ See [`DEPENDENCIES.md`](DEPENDENCIES.md) for exact pinned versions, verified com
 - **Supported target (Phase B+):** **Connection-level distribution** across Wi-Fi, Cellular, and Ethernet. Each new TCP 5-tuple or UDP session is pinned to one healthy physical `Network` for its entire lifetime.
 - **NOT supported without a remote relay:** **Single-flow aggregation / packet-level bonding.** Each physical Android interface has a separate IP address and NAT path. Remote servers reject packets for one TCP flow arriving from different source IPs. `NetworkPolicy.PinFlowsToNetwork` therefore rejects `false`.
 
-## 2. Package Structure & Honest Phase A1.1 API
+## 2. Package Structure & Honest Phase A1.4 API
 
 | File | Responsibility |
 | --- | --- |
 | `go.mod` | Go `1.24` module pinning `golang.org/x/mobile v0.0.0-20260209203831-923679eb55af` and `gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c` |
 | `tools.go` | `//go:build tools` anchor retaining `golang.org/x/mobile/bind` and `bind/java` across `go mod tidy` for `cmd/gobind` (excluded from runtime binaries) |
 | `contracts.go` | `gobind`-compatible `EngineConfig`, `FlowDecision`, `HostCallback`, error codes, `EngineInfo`, `MetricsSnapshot`, `ActiveConnectionInfo` (Go `int` maps to Java/Kotlin `long`) |
-| `policy.go` | `EngineConfig.Validate()`, `NetworkDescriptor`, `NetworkPolicy`, and thread-safe `PolicyStore` (`SetNetworks`, `SetNetworkPolicy`, VPN rejection, flow-pinning enforcement) |
-| `metrics.go` | Zero-initialized atomic `MetricsCollector` and deadlock-safe `SessionRegistry` (exposes `TCPCount()`/`UDPCount()`; keeps atomic `counts()` unexported for `gobind` compatibility) |
-| `engine.go` | Thread-safe `Engine` lifecycle (`Start(config, callback)`, `Stop()`, `IsRunning()`, `SetNetworks`, `SetNetworkPolicy`, `CloseNetworkSessions`, `CloseSessionById`, `GetMetrics`, `GetActiveConnections`, `GetEngineInfo`) with concurrent-`Start` guard, callback cleanup on failure, panic isolation, and honest `ErrForwardingNotEnabled` |
-| `gvisor_deps.go` | `//go:build gvisor` blank compile-only import anchor for CI verification (no runtime gVisor calls yet) |
-| `engine_test.go` | Unit tests for config/network/policy validation, honest Phase A1.1 state, lifecycle, concurrent-`Start` guard, callback cleanup, panic isolation, JSON schema, and race safety |
-| `scripts/build_android_arm64.sh` | Reproducible `gomobile bind` script (no `gomobile init`, which would overwrite pinned `gobind`) producing separate per-ABI AARs |
+| `policy.go` | `EngineConfig.Validate()`, `NetworkDescriptor`, `NetworkPolicy`, `DefaultNetworkPolicyJSON()`, and thread-safe `PolicyStore` (rejects `null` JSON, VPN networks, and `pinFlowsToNetwork=false`; marshals under `RLock`) |
+| `metrics.go` | Zero-initialized atomic `MetricsCollector` and deadlock-safe `SessionRegistry` (panic-isolated `safeClose`, `TCPCount()`/`UDPCount()`, unexported atomic `counts()`) |
+| `engine.go` | Thread-safe `Engine` lifecycle with `generation` guard preventing `Start()` resurrection after concurrent `Stop()`, `activeStack` cleanup on panic, panic isolation on `CloseNetworkSessions`/`CloseSessionById`, and honest `ErrForwardingNotEnabled` |
+| `gvisor_deps.go` | `//go:build gvisor` blank compile-only import anchor for CI verification (not linked into default AARs) |
+| `engine_test.go` | Unit & race tests covering validation, JSON `null` rejection, concurrent `Start`/`Stop` cancellation, repeated cycles, panic isolation in session/stack close, and honest unimplemented state |
+| `scripts/build_android_arm64.sh` | Reproducible `gomobile bind -trimpath` script producing separate per-ABI AARs and deduplicated `SHA256SUMS.txt` |
 | `scripts/verify_elf_16k.sh` | Standalone ELF64 machine + `LOAD` segment 16 KB alignment checker with `--expect-abi` |
-| `scripts/validate_java_api.sh` | Automated `gobind` Java API contract validator (required classes/methods, allowlisted skips, `javac` Android API check) |
-| `API_CONTRACT.md` | Complete exported API matrix (exposed to Java, internal-only allowlist, and not-implemented Phase B items) |
-| `DEPENDENCIES.md` | Exact versions, verified commit SHAs, licenses, ABI matrix, and toolchain status |
+| `scripts/validate_java_api.sh` | Frozen Contract `1.0.0` validator (exact 14-class set, exact return/param types, allowlisted skips, `javac` Android API 29 compilation) |
+| `scripts/generate_dependency_report.sh` | CI dependency, license, build-tag linkage, and `libgojni.so` binary check generator |
+| `API_CONTRACT.md` | Frozen API Contract v1.0.0 (classes, exact signatures, JSON schemas, callbacks, error codes, lifecycle/FD guarantees) |
+| `DEPENDENCIES.md` | Pinned versions, commit SHAs, licenses, binary linkage, and ABI matrix |
+| `REPRODUCIBILITY.md` | Clean-checkout build steps, strict `go.sum` policy, and unavoidable AAR nondeterminism notes |
 
-## 3. Future Android / JNI Integration Design (Not Implemented in Phase A1.1)
+## 3. Future Android / JNI Integration Design (Not Implemented in Phase A1.4)
 
 ### 3.1 Go-to-Kotlin Callback Interface (`HostCallback`)
 All types cross `gomobile/gobind` as primitives (`int`, `int64`, `bool`, `string`, `error`, `*FlowDecision`):

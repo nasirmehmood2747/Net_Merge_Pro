@@ -13,7 +13,7 @@ var (
 	ErrInvalidMtu           = errors.New("invalid MTU: must be between 576 and 9000")
 	ErrNilHostCallback      = errors.New("HostCallback must not be nil")
 	ErrAlreadyRunning       = errors.New("netmergeengine is already running")
-	ErrForwardingNotEnabled = errors.New("Phase A1.3.2 foundation only: real gVisor packet forwarding is not enabled yet")
+	ErrForwardingNotEnabled = errors.New("Phase A1.4 foundation only: real gVisor packet forwarding is not enabled yet")
 )
 
 // PacketStack abstracts the underlying user-space TCP/IP stack (gVisor in Phase B).
@@ -38,15 +38,16 @@ type PacketStackFactory func(
 
 // Engine manages a single native forwarding session behind a thread-safe lifecycle lock.
 type Engine struct {
-	mu       sync.Mutex
-	stack    PacketStack
-	callback HostCallback
-	starting bool
-	running  bool
-	metrics  *MetricsCollector
-	sessions *SessionRegistry
-	policy   *PolicyStore
-	factory  PacketStackFactory
+	mu         sync.Mutex
+	stack      PacketStack
+	callback   HostCallback
+	generation uint64
+	starting   bool
+	running    bool
+	metrics    *MetricsCollector
+	sessions   *SessionRegistry
+	policy     *PolicyStore
+	factory    PacketStackFactory
 }
 
 // NewEngine creates an isolated Engine instance with the given stack factory.
@@ -83,11 +84,16 @@ func phaseA1UnimplementedFactory(
 //   - In Phase A1, Start() returns ErrForwardingNotEnabled and does NOT read, write, or close TunFd.
 func (e *Engine) Start(config *EngineConfig, callback HostCallback) (err error) {
 	acquiredStart := false
+	var startGen uint64
+	var activeStack PacketStack
 	defer func() {
 		if r := recover(); r != nil {
+			if activeStack != nil {
+				safeStopStack(activeStack, e.metrics, callback)
+			}
 			if acquiredStart {
 				e.mu.Lock()
-				if !e.running {
+				if e.generation == startGen && !e.running {
 					e.starting = false
 					e.callback = nil
 				}
@@ -115,6 +121,8 @@ func (e *Engine) Start(config *EngineConfig, callback HostCallback) (err error) 
 		e.mu.Unlock()
 		return ErrAlreadyRunning
 	}
+	e.generation++
+	startGen = e.generation
 	e.starting = true
 	acquiredStart = true
 	e.metrics.Reset(false)
@@ -124,7 +132,7 @@ func (e *Engine) Start(config *EngineConfig, callback HostCallback) (err error) 
 
 	clearStarting := func() {
 		e.mu.Lock()
-		if !e.running {
+		if e.generation == startGen && !e.running {
 			e.starting = false
 			e.callback = nil
 		}
@@ -138,23 +146,52 @@ func (e *Engine) Start(config *EngineConfig, callback HostCallback) (err error) 
 		safeLog(callback, "W", "Engine Start aborted: "+buildErr.Error())
 		return buildErr
 	}
+	if stack == nil {
+		clearStarting()
+		nilErr := errors.New("PacketStack factory returned nil stack without error")
+		e.metrics.RecordEngineError(nilErr.Error())
+		safeLog(callback, "E", nilErr.Error())
+		return nilErr
+	}
+	activeStack = stack
+
+	// Check if Stop() raced while factory() was running before starting the stack.
+	e.mu.Lock()
+	cancelledBeforeStart := !e.starting || e.generation != startGen
+	e.mu.Unlock()
+	if cancelledBeforeStart {
+		safeStopStack(stack, e.metrics, callback)
+		activeStack = nil
+		clearStarting()
+		return errors.New("engine Start cancelled by concurrent Stop")
+	}
 
 	if startErr := stack.Start(); startErr != nil {
+		safeStopStack(stack, e.metrics, callback)
+		activeStack = nil
 		clearStarting()
 		e.metrics.RecordEngineError(startErr.Error())
 		safeLog(callback, "E", "PacketStack Start failed: "+startErr.Error())
-		_ = stack.Stop()
 		return startErr
 	}
 
 	e.mu.Lock()
-	if e.running {
-		e.starting = false
+	if e.running || !e.starting || e.generation != startGen {
+		cancelled := e.generation != startGen
+		if !cancelled {
+			e.starting = false
+			e.callback = nil
+		}
 		e.mu.Unlock()
-		_ = stack.Stop()
+		safeStopStack(stack, e.metrics, callback)
+		activeStack = nil
+		if cancelled {
+			return errors.New("engine Start cancelled by concurrent Stop")
+		}
 		return ErrAlreadyRunning
 	}
 	e.stack = stack
+	activeStack = nil
 	e.starting = false
 	e.running = true
 	e.metrics.forwardingEnabled.Store(stack.IsForwardingImplemented())
@@ -168,19 +205,22 @@ func (e *Engine) Start(config *EngineConfig, callback HostCallback) (err error) 
 	return nil
 }
 
-// Stop tears down the active PacketStack and closes all tracked sessions.
+// Stop tears down the active PacketStack, cancels any in-flight Start, and closes all tracked sessions.
 // Safe to call repeatedly and from any goroutine/thread.
 func (e *Engine) Stop() {
 	e.mu.Lock()
+	e.generation++
 	stack := e.stack
 	callback := e.callback
 	wasRunning := e.running
+	wasStarting := e.starting
 	e.stack = nil
 	e.callback = nil
+	e.starting = false
 	e.running = false
 	e.mu.Unlock()
 
-	if !wasRunning && stack == nil {
+	if !wasRunning && !wasStarting && stack == nil {
 		e.metrics.SetRunning(false)
 		return
 	}
@@ -196,10 +236,7 @@ func (e *Engine) Stop() {
 	}()
 
 	if stack != nil {
-		if err := stack.Stop(); err != nil {
-			e.metrics.RecordEngineError("PacketStack Stop error: " + err.Error())
-			safeLog(callback, "W", "PacketStack Stop error: "+err.Error())
-		}
+		safeStopStack(stack, e.metrics, callback)
 	}
 	e.sessions.CloseAll()
 	safeLog(callback, "I", "Engine stopped cleanly")
@@ -243,32 +280,50 @@ func (e *Engine) GetNetworkPolicy() string {
 }
 
 // CloseNetworkSessions terminates all active flows pinned to networkId.
-func (e *Engine) CloseNetworkSessions(networkId string) int {
+func (e *Engine) CloseNetworkSessions(networkId string) (closed int) {
 	e.mu.Lock()
 	stack := e.stack
+	callback := e.callback
 	e.mu.Unlock()
 
-	closed := e.sessions.CloseByNetwork(networkId)
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("native CloseNetworkSessions panic recovered: %v", r)
+			e.metrics.RecordEngineError(msg)
+			safeLog(callback, "E", msg)
+		}
+		tcpCount, udpCount := e.sessions.counts()
+		e.metrics.SetActiveCounts(tcpCount, udpCount)
+	}()
+
+	closed = e.sessions.CloseByNetwork(networkId)
 	if stack != nil {
 		closed += stack.CloseNetworkSessions(networkId)
 	}
-	tcpCount, udpCount := e.sessions.counts()
-	e.metrics.SetActiveCounts(tcpCount, udpCount)
 	return closed
 }
 
 // CloseSessionById terminates a single tracked TCP or UDP session.
-func (e *Engine) CloseSessionById(sessionId string) bool {
+func (e *Engine) CloseSessionById(sessionId string) (closed bool) {
 	e.mu.Lock()
 	stack := e.stack
+	callback := e.callback
 	e.mu.Unlock()
 
-	closed := e.sessions.CloseById(sessionId)
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("native CloseSessionById panic recovered: %v", r)
+			e.metrics.RecordEngineError(msg)
+			safeLog(callback, "E", msg)
+		}
+		tcpCount, udpCount := e.sessions.counts()
+		e.metrics.SetActiveCounts(tcpCount, udpCount)
+	}()
+
+	closed = e.sessions.CloseById(sessionId)
 	if stack != nil && stack.CloseSessionById(sessionId) {
 		closed = true
 	}
-	tcpCount, udpCount := e.sessions.counts()
-	e.metrics.SetActiveCounts(tcpCount, udpCount)
 	return closed
 }
 
@@ -282,6 +337,27 @@ func (e *Engine) GetMetrics() string {
 // GetActiveConnections returns currently tracked sessions serialized as a JSON array.
 func (e *Engine) GetActiveConnections() string {
 	return e.sessions.SnapshotJSON()
+}
+
+func safeStopStack(stack PacketStack, metrics *MetricsCollector, cb HostCallback) {
+	if stack == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("PacketStack Stop panic recovered: %v", r)
+			if metrics != nil {
+				metrics.RecordEngineError(msg)
+			}
+			safeLog(cb, "E", msg)
+		}
+	}()
+	if err := stack.Stop(); err != nil {
+		if metrics != nil {
+			metrics.RecordEngineError("PacketStack Stop error: " + err.Error())
+		}
+		safeLog(cb, "W", "PacketStack Stop error: "+err.Error())
+	}
 }
 
 func safeLog(cb HostCallback, level string, message string) {
@@ -358,7 +434,7 @@ func GetActiveConnections() string {
 func GetEngineInfo() string {
 	info := EngineInfo{
 		Version:               PhaseVersion,
-		Phase:                 "Phase A1.3.2 (Foundation Only)",
+		Phase:                 "Phase A1.4 (Foundation Only — API Contract 1.0.0 Frozen)",
 		StackBackend:          "gvisor-netstack-planned",
 		ForwardingImplemented: false,
 		SupportsIpv6:          false,

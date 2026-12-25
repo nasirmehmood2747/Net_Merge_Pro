@@ -164,6 +164,16 @@ func (r *SessionRegistry) Unregister(sessionId string) {
 	r.mu.Unlock()
 }
 
+func safeClose(fn func()) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	fn()
+}
+
 func (r *SessionRegistry) CloseById(sessionId string) bool {
 	r.mu.Lock()
 	entry, ok := r.sessions[sessionId]
@@ -174,9 +184,7 @@ func (r *SessionRegistry) CloseById(sessionId string) bool {
 	if !ok {
 		return false
 	}
-	if entry.closeFn != nil {
-		entry.closeFn()
-	}
+	safeClose(entry.closeFn)
 	return true
 }
 
@@ -193,7 +201,7 @@ func (r *SessionRegistry) CloseByNetwork(networkId string) int {
 	}
 	r.mu.Unlock()
 	for _, fn := range toClose {
-		fn()
+		safeClose(fn)
 	}
 	return len(toClose)
 }
@@ -209,7 +217,7 @@ func (r *SessionRegistry) CloseAll() int {
 	}
 	r.mu.Unlock()
 	for _, fn := range toClose {
-		fn()
+		safeClose(fn)
 	}
 	return len(toClose)
 }

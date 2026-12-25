@@ -139,6 +139,9 @@ func (s *PolicyStore) SetNetworks(networksJson string) error {
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidNetworkJson, err)
 	}
+	if parsed == nil {
+		return fmt.Errorf("%w: null payload (use [] to clear)", ErrInvalidNetworkJson)
+	}
 
 	seen := make(map[string]bool, len(parsed))
 	normalized := make([]NetworkDescriptor, 0, len(parsed))
@@ -235,10 +238,8 @@ func (s *PolicyStore) SetPolicy(policyJson string) error {
 // NetworksJSON returns the currently stored upstream candidate descriptors as JSON.
 func (s *PolicyStore) NetworksJSON() string {
 	s.mu.RLock()
-	copySlice := make([]NetworkDescriptor, len(s.networks))
-	copy(copySlice, s.networks)
+	data, err := json.Marshal(s.networks)
 	s.mu.RUnlock()
-	data, err := json.Marshal(copySlice)
 	if err != nil {
 		return "[]"
 	}
@@ -248,9 +249,8 @@ func (s *PolicyStore) NetworksJSON() string {
 // PolicyJSON returns the currently stored scheduling policy as JSON.
 func (s *PolicyStore) PolicyJSON() string {
 	s.mu.RLock()
-	pol := s.policy
+	data, err := json.Marshal(s.policy)
 	s.mu.RUnlock()
-	data, err := json.Marshal(pol)
 	if err != nil {
 		return "{}"
 	}
