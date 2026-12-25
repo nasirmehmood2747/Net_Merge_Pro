@@ -25,10 +25,11 @@ See [`DEPENDENCIES.md`](DEPENDENCIES.md) for exact pinned versions, verified com
 
 | File | Responsibility |
 | --- | --- |
-| `go.mod` | Go `1.24` module pinning `gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c` |
+| `go.mod` | Go `1.24` module pinning `golang.org/x/mobile v0.0.0-20260209203831-923679eb55af` and `gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c` |
+| `tools.go` | `//go:build tools` anchor retaining `golang.org/x/mobile/bind` and `bind/java` across `go mod tidy` for `cmd/gobind` (excluded from runtime binaries) |
 | `contracts.go` | `gobind`-compatible `EngineConfig`, `FlowDecision`, `HostCallback`, error codes, `EngineInfo`, `MetricsSnapshot`, `ActiveConnectionInfo` (Go `int` maps to Java/Kotlin `long`) |
 | `policy.go` | `EngineConfig.Validate()`, `NetworkDescriptor`, `NetworkPolicy`, and thread-safe `PolicyStore` (`SetNetworks`, `SetNetworkPolicy`, VPN rejection, flow-pinning enforcement) |
-| `metrics.go` | Zero-initialized atomic `MetricsCollector` and deadlock-safe `SessionRegistry` |
+| `metrics.go` | Zero-initialized atomic `MetricsCollector` and deadlock-safe `SessionRegistry` (exposes `TCPCount()`/`UDPCount()`; keeps atomic `counts()` unexported for `gobind` compatibility) |
 | `engine.go` | Thread-safe `Engine` lifecycle (`Start(config, callback)`, `Stop()`, `IsRunning()`, `SetNetworks`, `SetNetworkPolicy`, `CloseNetworkSessions`, `CloseSessionById`, `GetMetrics`, `GetActiveConnections`, `GetEngineInfo`) with concurrent-`Start` guard, callback cleanup on failure, panic isolation, and honest `ErrForwardingNotEnabled` |
 | `gvisor_deps.go` | `//go:build gvisor` blank compile-only import anchor for CI verification (no runtime gVisor calls yet) |
 | `engine_test.go` | Unit tests for config/network/policy validation, honest Phase A1.1 state, lifecycle, concurrent-`Start` guard, callback cleanup, panic isolation, JSON schema, and race safety |

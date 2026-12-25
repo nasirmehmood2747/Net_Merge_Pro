@@ -4,14 +4,16 @@ All dependencies are legitimate open-source projects. **No source code or binari
 
 ## 1. Go Module Dependencies (`go.mod`)
 
-| Module | Pinned Version | Commit SHA | License | Source | Usage Status in Phase A1.1 |
+| Module | Pinned Version | Commit SHA | License | Source | Usage Status in Phase A1.3 |
 | --- | --- | --- | --- | --- | --- |
+| `golang.org/x/mobile` | `v0.0.0-20260209203831-923679eb55af` | `923679eb55af436ea90c5ce1fb55abc7f7cdb0d7` | BSD-3-Clause | `go.googlesource.com/mobile` (`github.com/golang/mobile`) | Retained via `tools.go` (`//go:build tools`) so `cmd/gobind` resolves `golang.org/x/mobile/bind` and `bind/java` support files; excluded from runtime binaries. |
 | `gvisor.dev/gvisor` | `v0.0.0-20250503011706-39ed1f5ac29c` | `39ed1f5ac29cb9a2d99d41502de53b8f0e2d19b6` | Apache-2.0 | `github.com/google/gvisor` | **Declared only (blank imports in `gvisor_deps.go` behind `//go:build gvisor`).** No gVisor APIs are called at runtime yet. |
 
 - Verified directly against `proxy.golang.org` and GitHub:
   - `gvisor.dev/gvisor@v0.0.0-20250503011706-39ed1f5ac29c` declares `go 1.23.1` (compatible with Go `1.24.3`).
   - All 8 blank-imported packages (`adapters/gonet`, `link/fdbased`, `network/ipv4`, `network/ipv6`, `stack`, `transport/tcp`, `transport/udp`, `waiter`) exist at commit `39ed1f5ac29cb9a2d99d41502de53b8f0e2d19b6`.
-- **`go.sum` status:** Not yet generated because `go` is not installed in this container. Run `go mod tidy && go mod verify` in GitHub Actions (`.github/workflows/build-go-engine.yml`) or on a host with Go `1.24.3`, then commit the generated `go.sum`.
+  - `golang.org/x/mobile/bind` and `bind/java` exist at commit `923679eb55af436ea90c5ce1fb55abc7f7cdb0d7` (`go 1.24.0`).
+- **`go.sum` status:** Not yet committed locally because `go` is not installed in this container. CI uploads generated `go.sum` in both the `if: always()` diagnostics artifact and the `if: success()` verified artifact bundle.
 
 ## 2. Build Toolchain (Pinned for CI & External Builds)
 

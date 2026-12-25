@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase A1.2)
+name: Build Go NetMerge Engine (Phase A1.3)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   build-android-native:
-    name: Validate Go Engine & Build Separate ABIs
+    name: Validate Go Engine, Bindings & Separate ABIs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -56,8 +56,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Licenses are already accepted by setup-android; avoid `yes | sdkmanager` because
-          # SIGPIPE from `yes` fails the step under `set -o pipefail`.
           sdkmanager --install "platforms;android-${ANDROID_API}" "ndk;${NDK_VERSION}"
           PLATFORM_JAR="${ANDROID_HOME}/platforms/android-${ANDROID_API}/android.jar"
           test -f "${PLATFORM_JAR}"
@@ -67,9 +65,7 @@ jobs:
           test -f "${NDK_PATH}/meta/abis.json"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
           echo "Installed platform jar: ${PLATFORM_JAR}"
-          echo "Installed NDK:"
           cat "${NDK_PATH}/source.properties"
-          echo "Installed JDK tools:"
           java -version
           javac -version
           command -v jar
@@ -87,43 +83,71 @@ jobs:
           test -x "${GOBIN_DIR}/gobind"
           echo "Installed gomobile and gobind at ${GOMOBILE_REF}"
 
-      - name: Verify Go dependencies (go mod tidy & verify)
+      - name: Prepare diagnostics and output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh
+          rm -rf dist ci-diagnostics
+          mkdir -p dist ci-diagnostics/gobind-java
+
+      - name: Verify Go dependencies (go mod tidy, verify & mobile/bind resolution)
         shell: bash
         run: |
           set -euo pipefail
           if [[ ! -f go.sum ]]; then
-            echo "::warning::go/netmergeengine/go.sum is missing in the repo; generating via go mod tidy. Download and commit go.sum from the uploaded CI artifact."
+            echo "::warning::go/netmergeengine/go.sum is missing in the repo; generating via go mod tidy. Download go.sum from the diagnostic/success artifact and commit it."
           fi
           go mod tidy
           go mod verify
-          echo "Verified go.mod pins gvisor.dev/gvisor ${GVISOR_VERSION}:"
+          go env > ci-diagnostics/go-env.txt
+          go list -m all > ci-diagnostics/go-modules.txt
+          echo "=== Verifying pinned module versions ==="
           grep "gvisor.dev/gvisor" go.mod
+          grep "golang.org/x/mobile" go.mod
+          echo "=== Verifying golang.org/x/mobile/bind and bind/java resolve ==="
+          go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind | tee ci-diagnostics/mobile-bind-paths.txt
+          go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind/java | tee -a ci-diagnostics/mobile-bind-paths.txt
 
       - name: Run go vet
         shell: bash
         run: |
           set -euo pipefail
-          go vet ./...
+          go vet ./... 2>&1 | tee ci-diagnostics/go-vet.log
 
       - name: Run go test -race
         shell: bash
         run: |
           set -euo pipefail
-          go test -race -v ./...
+          go test -race -v ./... 2>&1 | tee ci-diagnostics/go-test-race.log
 
       - name: Verify gVisor compile-only dependency graph (-tags gvisor)
         shell: bash
         run: |
           set -euo pipefail
-          go build -tags gvisor ./...
+          go build -tags gvisor ./... 2>&1 | tee ci-diagnostics/gvisor-compile-only.log
 
-      - name: Prepare output directory and scripts
+      - name: Preflight validate gobind and Java binding generation
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x scripts/build_android_arm64.sh scripts/verify_elf_16k.sh
-          rm -rf dist
-          mkdir -p dist
+          TMP_BIND="$(mktemp -d)"
+          trap 'rm -rf "${TMP_BIND}"' EXIT
+          echo "=== Running gobind -lang=go,java ==="
+          gobind -lang=go,java -outdir="${TMP_BIND}" github.com/nextgenfix/netmergeengine 2>&1 | tee ci-diagnostics/gobind-preflight.log
+          echo "=== Generated Java binding files ==="
+          find "${TMP_BIND}/java" -type f | sort | tee ci-diagnostics/gobind-java-files.txt
+          cp -R "${TMP_BIND}/java/." ci-diagnostics/gobind-java/
+          echo "=== Inspecting key generated Java classes ==="
+          test -f "${TMP_BIND}/java/netmergeengine/Netmergeengine.java"
+          test -f "${TMP_BIND}/java/netmergeengine/SessionRegistry.java"
+          test -f "${TMP_BIND}/java/netmergeengine/HostCallback.java"
+          echo "--- Netmergeengine.java public API ---"
+          grep -nE '^[[:space:]]*public ' "${TMP_BIND}/java/netmergeengine/Netmergeengine.java"
+          echo "--- SessionRegistry.java count methods ---"
+          grep -inE 'tcpcount|udpcount' "${TMP_BIND}/java/netmergeengine/SessionRegistry.java"
+          echo "--- HostCallback.java public API ---"
+          grep -nE '^[[:space:]]*public ' "${TMP_BIND}/java/netmergeengine/HostCallback.java"
 
       - name: Build ARM64 AAR (arm64-v8a) and verify 16 KB ELF alignment
         shell: bash
@@ -135,7 +159,7 @@ jobs:
           SKIP_GO_CHECKS: "1"
         run: |
           set -euo pipefail
-          ./scripts/build_android_arm64.sh
+          ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-arm64-v8a.log
 
       - name: Build x86_64 AAR (x86_64) and verify 16 KB ELF alignment
         shell: bash
@@ -147,25 +171,36 @@ jobs:
           SKIP_GO_CHECKS: "1"
         run: |
           set -euo pipefail
-          ./scripts/build_android_arm64.sh
+          ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-x86_64.log
 
       - name: Summarize verified AAR sizes and SHA-256 checksums
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== Verified Artifacts ==="
-          ls -lh dist/*.aar
-          echo "=== Exact Byte Sizes ==="
-          stat -c '%n %s bytes' dist/*.aar
-          echo "=== SHA256SUMS.txt ==="
-          cat dist/SHA256SUMS.txt
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          echo "=== Verified Artifacts ===" | tee ci-diagnostics/verified-summary.txt
+          ls -lh dist/*.aar | tee -a ci-diagnostics/verified-summary.txt
+          echo "=== Exact Byte Sizes ===" | tee -a ci-diagnostics/verified-summary.txt
+          stat -c '%n %s bytes' dist/*.aar | tee -a ci-diagnostics/verified-summary.txt
+          echo "=== SHA256SUMS.txt ===" | tee -a ci-diagnostics/verified-summary.txt
+          cat dist/SHA256SUMS.txt | tee -a ci-diagnostics/verified-summary.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt) | tee -a ci-diagnostics/verified-summary.txt
 
-      - name: Upload verified Phase A1.2 artifacts
+      - name: Upload diagnostic logs and recovered go.sum (always, NOT verified AARs)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: netmergeengine-phase-a1.3-diagnostics
+          if-no-files-found: warn
+          path: |
+            go/netmergeengine/go.sum
+            go/netmergeengine/go.mod
+            go/netmergeengine/ci-diagnostics/
+
+      - name: Upload verified Phase A1.3 AAR artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.2-artifacts
+          name: netmergeengine-phase-a1.3-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar

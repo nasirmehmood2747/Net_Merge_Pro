@@ -22,7 +22,7 @@ const (
 	MaxMTU     = 9000
 
 	// PhaseVersion identifies the current native module contract revision.
-	PhaseVersion = "phase-a1.1-foundation-0.2.1"
+	PhaseVersion = "phase-a1.3-foundation-0.2.2"
 )
 
 // EngineConfig carries validated startup parameters across the gomobile/JNI boundary.

@@ -214,7 +214,21 @@ func (r *SessionRegistry) CloseAll() int {
 	return len(toClose)
 }
 
-func (r *SessionRegistry) Counts() (tcpCount int, udpCount int) {
+// TCPCount returns the number of active TCP and DNS/TCP sessions.
+func (r *SessionRegistry) TCPCount() int {
+	tcpCount, _ := r.counts()
+	return tcpCount
+}
+
+// UDPCount returns the number of active UDP and DNS/UDP sessions.
+func (r *SessionRegistry) UDPCount() int {
+	_, udpCount := r.counts()
+	return udpCount
+}
+
+// counts returns active TCP and UDP session counts atomically under a single read lock.
+// Unexported because gobind forbids returning two non-error values.
+func (r *SessionRegistry) counts() (tcpCount int, udpCount int) {
 	r.mu.RLock()
 	for _, entry := range r.sessions {
 		if entry.info.Protocol == "TCP" || entry.info.Protocol == "DNS/TCP" {

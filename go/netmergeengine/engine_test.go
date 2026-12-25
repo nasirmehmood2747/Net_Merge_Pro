@@ -257,6 +257,9 @@ func TestLifecycleWithInjectableStack(t *testing.T) {
 	if len(active) != 2 || active[0].SessionId != "udp-1" {
 		t.Fatalf("expected 2 active sessions sorted newest-first, got %+v", active)
 	}
+	if tcp, udp := capturedSessions.TCPCount(), capturedSessions.UDPCount(); tcp != 1 || udp != 1 {
+		t.Fatalf("expected TCPCount=1 UDPCount=1, got tcp=%d udp=%d", tcp, udp)
+	}
 
 	if closed := eng.CloseNetworkSessions("net-wifi"); closed < 1 {
 		t.Fatalf("expected wifi session closed, got %d", closed)
@@ -264,12 +267,18 @@ func TestLifecycleWithInjectableStack(t *testing.T) {
 	if closedWifi.Load() != 1 || closedCell.Load() != 0 {
 		t.Fatalf("unexpected close counts wifi=%d cell=%d", closedWifi.Load(), closedCell.Load())
 	}
+	if tcp, udp := capturedSessions.TCPCount(), capturedSessions.UDPCount(); tcp != 0 || udp != 1 {
+		t.Fatalf("expected TCPCount=0 UDPCount=1 after wifi teardown, got tcp=%d udp=%d", tcp, udp)
+	}
 
 	if !eng.CloseSessionById("udp-1") {
 		t.Fatalf("expected CloseSessionById(udp-1) == true")
 	}
 	if closedCell.Load() != 1 {
 		t.Fatalf("expected cell session close callback once, got %d", closedCell.Load())
+	}
+	if tcp, udp := capturedSessions.TCPCount(), capturedSessions.UDPCount(); tcp != 0 || udp != 0 {
+		t.Fatalf("expected TCPCount=0 UDPCount=0 after closing all sessions, got tcp=%d udp=%d", tcp, udp)
 	}
 
 	eng.Stop()
