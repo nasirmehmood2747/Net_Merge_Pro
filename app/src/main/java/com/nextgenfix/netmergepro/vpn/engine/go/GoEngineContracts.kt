@@ -39,7 +39,7 @@ data class GoEngineConfigSpec(
     val enableIpv4: Boolean = true,
     val enableIpv6: Boolean = false,
     val networkSelectionMode: String = "BALANCED",
-    val logLevel: String = "info"
+    val logLevel: String = GoEngineConfigMapper.GO_LOG_LEVEL_STANDARD
 )
 
 /**
@@ -142,6 +142,18 @@ interface GoHostCallbackDelegate {
 }
 
 /**
+ * Honest stage-by-stage result for native-loading diagnostics.
+ * Distinguishes Java binding class resolution from native `libgojni.so` loading and Go engine init.
+ */
+data class GoDiagnosticProbeResult(
+    val javaBindingsResolved: Boolean = false,
+    val nativeLibraryLoaded: Boolean = false,
+    val engineInitialized: Boolean = false,
+    val engineInfoJson: String = "",
+    val errorMessage: String? = null
+)
+
+/**
  * Seam over the frozen gomobile `netmergeengine.Netmergeengine` static API (v1.0.0).
  * Keeps unit/Robolectric tests completely deterministic when `libgojni.so` is absent.
  */
@@ -150,6 +162,35 @@ interface GoEngineNativeApi {
      * Attempts to load/verify the gomobile classes and native library without starting forwarding.
      */
     fun loadNativeLibrary(): Result<Unit>
+
+    /**
+     * Runs staged diagnostic probing (Java bindings resolved -> native lib loaded -> engine info init).
+     */
+    fun probeDiagnosticStages(): GoDiagnosticProbeResult {
+        val load = loadNativeLibrary()
+        return if (load.isSuccess) {
+            val infoJson = try {
+                getEngineInfo()
+            } catch (_: Throwable) {
+                ""
+            }
+            val parsed = GoEngineConfigMapper.parseEngineInfo(infoJson)
+            GoDiagnosticProbeResult(
+                javaBindingsResolved = true,
+                nativeLibraryLoaded = true,
+                engineInitialized = parsed != null && parsed.version.isNotBlank(),
+                engineInfoJson = infoJson
+            )
+        } else {
+            val ex = load.exceptionOrNull()
+            GoDiagnosticProbeResult(
+                javaBindingsResolved = ex !is GoEngineException || ex.cause !is ClassNotFoundException,
+                nativeLibraryLoaded = false,
+                engineInitialized = false,
+                errorMessage = ex?.message ?: "Go native library unavailable."
+            )
+        }
+    }
 
     @Throws(Exception::class)
     fun start(config: GoEngineConfigSpec, callback: GoHostCallbackDelegate)

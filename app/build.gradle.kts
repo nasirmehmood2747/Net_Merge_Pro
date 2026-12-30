@@ -52,12 +52,16 @@ android {
     release {
       isCrunchPngs = false
       isMinifyEnabled = false
+      buildConfigField("boolean", "GO_ENGINE_ENABLED", "false")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      // Dedicated debug diagnostic build: enables Phase B1/B2 Go native-loading probe only.
+      // Forwarding stays disabled; Go always stops and falls back safely to the Kotlin engine.
+      buildConfigField("boolean", "GO_ENGINE_ENABLED", "true")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -108,15 +112,18 @@ val goEngineJniLibsDir = goEngineOutputDir.map { it.dir("jniLibs") }
 val goEngineClassesJar = goEngineOutputDir.map { it.file("classes/netmergeengine-classes.jar") }
 
 val unpackGoEngineAars = if (!combinedGoEngineAar.isFile && perAbiGoAars.isNotEmpty()) {
+  val aarEntries: List<Pair<String, File>> = perAbiGoAars.toList()
+  val jniRootDir: File = goEngineJniLibsDir.get().asFile
+  val outClassesJar: File = goEngineClassesJar.get().asFile
   tasks.register("unpackNetMergeGoEngineAars") {
     group = "build setup"
     description = "Deduplicates classes.jar and merges per-ABI native libraries from Go engine AARs."
-    inputs.files(perAbiGoAars.map { it.second })
-    outputs.dir(goEngineJniLibsDir)
-    outputs.file(goEngineClassesJar)
+    inputs.files(aarEntries.map { it.second })
+    outputs.dir(jniRootDir)
+    outputs.file(outClassesJar)
     doLast {
-      val jniRoot = goEngineJniLibsDir.get().asFile
-      val outJar = goEngineClassesJar.get().asFile
+      val jniRoot = jniRootDir
+      val outJar = outClassesJar
       jniRoot.deleteRecursively()
       jniRoot.mkdirs()
       outJar.parentFile.mkdirs()
@@ -128,7 +135,7 @@ val unpackGoEngineAars = if (!combinedGoEngineAar.isFile && perAbiGoAars.isNotEm
 
       var referenceClassesHash: String? = null
       var referenceAbi: String? = null
-      perAbiGoAars.forEach { (abi, aarFile) ->
+      aarEntries.forEach { (abi, aarFile) ->
         ZipFile(aarFile).use { zip ->
           val classesEntry = zip.getEntry("classes.jar")
             ?: throw GradleException("Go engine AAR '${aarFile.name}' is missing classes.jar")

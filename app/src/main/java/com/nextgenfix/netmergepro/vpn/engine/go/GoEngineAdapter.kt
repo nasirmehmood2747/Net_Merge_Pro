@@ -4,7 +4,6 @@ import android.os.ParcelFileDescriptor
 import com.nextgenfix.netmergepro.model.ActiveConnectionInfo
 import com.nextgenfix.netmergepro.model.DetectedNetwork
 import com.nextgenfix.netmergepro.model.GoEngineStatus
-import com.nextgenfix.netmergepro.model.LogLevel
 import com.nextgenfix.netmergepro.model.NetMergePreferences
 import com.nextgenfix.netmergepro.model.UpstreamNetworkSummary
 import com.nextgenfix.netmergepro.model.VpnEngineMetrics
@@ -45,7 +44,8 @@ class GoEngineAdapter(
         ParcelFileDescriptorTunFdOwner.duplicateFrom(pfd)
     },
     private val onStatusChanged: (GoEngineStatus) -> Unit = {},
-    private val workerAwaitTimeoutMs: Long = DEFAULT_WORKER_AWAIT_TIMEOUT_MS
+    private val workerAwaitTimeoutMs: Long = DEFAULT_WORKER_AWAIT_TIMEOUT_MS,
+    private val nativeLibraryPresentCheck: () -> Boolean = { true }
 ) : VpnForwardingEngineContract {
 
     private val lifecycleLock = Any()
@@ -65,6 +65,15 @@ class GoEngineAdapter(
     private var currentProtector: SocketProtector? = socketProtector
     @Volatile
     private var currentUpstreamProvider: UpstreamNetworkProvider? = upstreamProvider
+    @Volatile
+    internal var lastNativeLibraryPresent: Boolean = false
+        private set
+    @Volatile
+    internal var lastJavaBindingsResolved: Boolean = false
+        private set
+    @Volatile
+    internal var lastEngineStopped: Boolean = false
+        private set
     private val inFlightCallbacks = AtomicInteger(0)
 
     private val _metrics = MutableStateFlow(VpnEngineMetrics(isRunning = false))
@@ -199,11 +208,27 @@ class GoEngineAdapter(
         var engineVersion: String? = null
 
         try {
-            // Stage 1: Load native library and verify frozen Java API v1.0.0 exists.
-            val loadResult = nativeApi.loadNativeLibrary()
-            if (loadResult.isFailure) {
-                val cause = loadResult.exceptionOrNull()
-                val errMsg = cause?.message ?: "Go native library unavailable."
+            // Stage 0: Check whether libgojni.so is packaged or extracted for this device ABI.
+            val present = try {
+                nativeLibraryPresentCheck()
+            } catch (_: Throwable) {
+                false
+            }
+            lastNativeLibraryPresent = present
+            lastEngineStopped = false
+            VpnLog.i("GO_NATIVE_LIBRARY_PRESENT=$present")
+
+            // Stages 1-2: Resolve Java bindings without <clinit>, load libgojni.so, verify getEngineInfo().
+            val probe = nativeApi.probeDiagnosticStages()
+            lastJavaBindingsResolved = probe.javaBindingsResolved
+            VpnLog.i("GO_JAVA_BINDINGS_RESOLVED=${probe.javaBindingsResolved}")
+            VpnLog.i("GO_NATIVE_LIBRARY_LOADED=${probe.nativeLibraryLoaded}")
+
+            if (!probe.nativeLibraryLoaded) {
+                val errMsg = probe.errorMessage ?: "Go native library unavailable."
+                VpnLog.i("GO_ENGINE_INITIALIZED=false")
+                VpnLog.i("GO_PACKET_STACK_INITIALIZED=false")
+                VpnLog.i("GO_PACKET_FORWARDING_ACTIVE=false")
                 publishStatus(
                     GoEngineStatus(
                         featureFlagEnabled = true,
@@ -218,10 +243,9 @@ class GoEngineAdapter(
                 )
                 VpnLog.w("Go engine stage=native_load failed: $errMsg")
                 return Result.failure(
-                    cause as? GoEngineException ?: GoEngineException(
+                    GoEngineException(
                         code = GoEngineErrorCodes.INTERNAL,
-                        message = errMsg,
-                        cause = cause
+                        message = errMsg
                     )
                 )
             }
@@ -230,9 +254,18 @@ class GoEngineAdapter(
                 return cancelledResult()
             }
 
-            // Stage 2: Read EngineInfo metadata and push JSON policy + non-VPN networks.
-            val info = GoEngineConfigMapper.parseEngineInfo(nativeApi.getEngineInfo())
+            // Stage 3: Read EngineInfo metadata and push JSON policy + non-VPN networks.
+            val infoJson = probe.engineInfoJson.ifBlank {
+                try {
+                    nativeApi.getEngineInfo()
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+            val info = GoEngineConfigMapper.parseEngineInfo(infoJson)
             engineVersion = info?.version?.takeIf { it.isNotBlank() }
+            engineInitialized = probe.engineInitialized || (info != null && info.version.isNotBlank())
+            VpnLog.i("GO_ENGINE_INITIALIZED=$engineInitialized${engineVersion?.let { " version=$it" } ?: ""}")
             val prefs = preferencesProvider()
             val policyJson = GoEngineConfigMapper.toNetworkPolicyJson(prefs)
             val networksJson = GoEngineConfigMapper.toNetworkDescriptorsJson(
@@ -269,7 +302,7 @@ class GoEngineAdapter(
                 enableIpv4 = true,
                 enableIpv6 = false,
                 networkSelectionMode = prefs.schedulingMode.name,
-                logLevel = toGoLogLevel(prefs.logLevel)
+                logLevel = GoEngineConfigMapper.toGoLogLevel(prefs.logLevel)
             )
 
             // Stage 4: Probe Go engine start(). Phase A1.4 / B1 foundation returns ErrCodeNotImplemented.
@@ -279,7 +312,7 @@ class GoEngineAdapter(
                 val msg = t.message ?: "Go engine start returned not implemented."
                 val isPhaseAFwdStub = info?.forwardingImplemented == false ||
                     msg.contains("not implemented", ignoreCase = true)
-                engineInitialized = isPhaseAFwdStub
+                engineInitialized = engineInitialized || isPhaseAFwdStub
                 val finalStatus = GoEngineStatus(
                     featureFlagEnabled = true,
                     nativeLibraryLoaded = true,
@@ -292,6 +325,8 @@ class GoEngineAdapter(
                     lastError = msg
                 )
                 publishStatus(finalStatus)
+                VpnLog.i("GO_PACKET_STACK_INITIALIZED=false")
+                VpnLog.i("GO_PACKET_FORWARDING_ACTIVE=false")
                 VpnLog.i(
                     "Go engine stage=probe nativeLoaded=true goInitialized=$engineInitialized " +
                         "stackInitialized=false forwardingActive=false fallback=Kotlin reason=${scrubLogText(msg)}"
@@ -330,6 +365,8 @@ class GoEngineAdapter(
                         lastError = msg
                     )
                 )
+                VpnLog.i("GO_PACKET_STACK_INITIALIZED=false")
+                VpnLog.i("GO_PACKET_FORWARDING_ACTIVE=false")
                 VpnLog.i(
                     "Go engine stage=probe nativeLoaded=true goInitialized=true " +
                         "stackInitialized=false forwardingActive=false fallback=Kotlin"
@@ -448,6 +485,7 @@ class GoEngineAdapter(
         }
 
         _metrics.value = _metrics.value.copy(isRunning = false)
+        lastEngineStopped = true
     }
 
     /**
@@ -539,12 +577,6 @@ class GoEngineAdapter(
                 }
             }
         }
-    }
-
-    private fun toGoLogLevel(level: LogLevel): String = when (level) {
-        LogLevel.MINIMAL -> "warn"
-        LogLevel.STANDARD -> "info"
-        LogLevel.VERBOSE -> "debug"
     }
 
     private fun scrubLogText(raw: String): String =

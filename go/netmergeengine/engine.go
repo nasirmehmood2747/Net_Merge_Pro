@@ -54,7 +54,7 @@ type Engine struct {
 // Passing nil uses the honest Phase A1 stub factory returning ErrForwardingNotEnabled.
 func NewEngine(factory PacketStackFactory) *Engine {
 	if factory == nil {
-		factory = phaseA1UnimplementedFactory
+		factory = defaultPacketStackFactory()
 	}
 	return &Engine{
 		metrics:  &MetricsCollector{},
@@ -432,17 +432,7 @@ func GetActiveConnections() string {
 
 // GetEngineInfo returns static module capability metadata as JSON.
 func GetEngineInfo() string {
-	info := EngineInfo{
-		Version:               PhaseVersion,
-		Phase:                 "Phase A1.4 (Foundation Only — API Contract 1.0.0 Frozen)",
-		StackBackend:          "gvisor-netstack-planned",
-		ForwardingImplemented: false,
-		SupportsIpv6:          false,
-		DefaultMtu:            DefaultMTU,
-		Requires16KbAlignment: true,
-		ApplicationIdTarget:   "com.nextgenfix.netmergepro",
-	}
-	data, err := json.Marshal(info)
+	data, err := json.Marshal(buildEngineInfo())
 	if err != nil {
 		return "{}"
 	}

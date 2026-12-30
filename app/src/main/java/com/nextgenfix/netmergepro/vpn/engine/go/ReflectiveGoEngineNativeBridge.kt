@@ -61,16 +61,86 @@ class ReflectiveGoEngineNativeBridge(
         }
     }
 
+    override fun probeDiagnosticStages(): GoDiagnosticProbeResult {
+        bound?.let { cached ->
+            return try {
+                val infoJson = (invokeUnwrapping(cached.getEngineInfo, null) as? String) ?: ""
+                val parsed = GoEngineConfigMapper.parseEngineInfo(infoJson)
+                GoDiagnosticProbeResult(
+                    javaBindingsResolved = true,
+                    nativeLibraryLoaded = true,
+                    engineInitialized = parsed != null && parsed.version.isNotBlank(),
+                    engineInfoJson = infoJson
+                )
+            } catch (t: Throwable) {
+                GoDiagnosticProbeResult(
+                    javaBindingsResolved = true,
+                    nativeLibraryLoaded = true,
+                    engineInitialized = false,
+                    errorMessage = classifyNativeFailure(t).message
+                )
+            }
+        }
+
+        // Step 1: Resolve all 4 contract classes & method signatures WITHOUT running <clinit>.
+        val resolvedMethods = try {
+            synchronized(lock) {
+                resolveMethodsWithoutInit(classLoader)
+            }
+        } catch (t: Throwable) {
+            return GoDiagnosticProbeResult(
+                javaBindingsResolved = false,
+                nativeLibraryLoaded = false,
+                engineInitialized = false,
+                errorMessage = classifyNativeFailure(t).message
+            )
+        }
+
+        // Step 2: Initialize Netmergeengine (runs go.Seq.touch() -> System.loadLibrary("gojni") + _init()).
+        try {
+            Class.forName(CLASS_NETMERGEENGINE, true, classLoader ?: ReflectiveGoEngineNativeBridge::class.java.classLoader)
+        } catch (t: Throwable) {
+            return GoDiagnosticProbeResult(
+                javaBindingsResolved = true,
+                nativeLibraryLoaded = false,
+                engineInitialized = false,
+                errorMessage = classifyNativeFailure(t).message
+            )
+        }
+
+        // Step 3: Invoke getEngineInfo() to confirm Go engine initialization works across JNI.
+        return try {
+            val infoJson = (invokeUnwrapping(resolvedMethods.getEngineInfo, null) as? String) ?: ""
+            synchronized(lock) {
+                bound = resolvedMethods
+            }
+            val parsed = GoEngineConfigMapper.parseEngineInfo(infoJson)
+            GoDiagnosticProbeResult(
+                javaBindingsResolved = true,
+                nativeLibraryLoaded = true,
+                engineInitialized = parsed != null && parsed.version.isNotBlank(),
+                engineInfoJson = infoJson
+            )
+        } catch (t: Throwable) {
+            GoDiagnosticProbeResult(
+                javaBindingsResolved = true,
+                nativeLibraryLoaded = true,
+                engineInitialized = false,
+                errorMessage = classifyNativeFailure(t).message
+            )
+        }
+    }
+
     override fun start(config: GoEngineConfigSpec, callback: GoHostCallbackDelegate) {
         val m = ensureBound()
-        val cfgObj = m.defaultEngineConfig.invoke(null, config.mtu)
+        val cfgObj = m.defaultEngineConfig.invoke(null, config.tunFd)
             ?: m.engineConfigClass.getDeclaredConstructor().newInstance()
         m.cfgSetTunFd.invoke(cfgObj, config.tunFd)
         m.cfgSetMtu.invoke(cfgObj, config.mtu)
         m.cfgSetEnableIpv4.invoke(cfgObj, config.enableIpv4)
         m.cfgSetEnableIpv6.invoke(cfgObj, config.enableIpv6)
         m.cfgSetNetworkSelectionMode.invoke(cfgObj, config.networkSelectionMode)
-        m.cfgSetLogLevel.invoke(cfgObj, config.logLevel)
+        m.cfgSetLogLevel.invoke(cfgObj, GoEngineConfigMapper.normalizeGoLogLevel(config.logLevel))
 
         val callbackProxy = createHostCallbackProxy(m, callback)
         invokeUnwrapping(m.start, null, cfgObj, callbackProxy)
@@ -148,51 +218,54 @@ class ReflectiveGoEngineNativeBridge(
         bound?.let { return it }
         synchronized(lock) {
             bound?.let { return it }
-            val loader = classLoader
-            val singleton = loadClass(CLASS_NETMERGEENGINE, loader)
-            val engineConfig = loadClass(CLASS_ENGINE_CONFIG, loader)
-            val flowDecision = loadClass(CLASS_FLOW_DECISION, loader)
-            val hostCallback = loadClass(CLASS_HOST_CALLBACK, loader)
-
-            val resolved = BoundMethods(
-                singletonClass = singleton,
-                engineConfigClass = engineConfig,
-                flowDecisionClass = flowDecision,
-                hostCallbackInterface = hostCallback,
-                start = singleton.getMethod("start", engineConfig, hostCallback),
-                stop = singleton.getMethod("stop"),
-                isRunning = singleton.getMethod("isRunning"),
-                setNetworks = singleton.getMethod("setNetworks", String::class.java),
-                setNetworkPolicy = singleton.getMethod("setNetworkPolicy", String::class.java),
-                getConfiguredNetworks = singleton.getMethod("getConfiguredNetworks"),
-                getNetworkPolicy = singleton.getMethod("getNetworkPolicy"),
-                defaultNetworkPolicyJson = singleton.getMethod("defaultNetworkPolicyJSON"),
-                defaultEngineConfig = singleton.getMethod("defaultEngineConfig", Long::class.javaPrimitiveType),
-                closeNetworkSessions = singleton.getMethod("closeNetworkSessions", String::class.java),
-                closeSessionById = singleton.getMethod("closeSessionById", String::class.java),
-                getMetrics = singleton.getMethod("getMetrics"),
-                getActiveConnections = singleton.getMethod("getActiveConnections"),
-                getEngineInfo = singleton.getMethod("getEngineInfo"),
-                cfgSetTunFd = engineConfig.getMethod("setTunFd", Long::class.javaPrimitiveType),
-                cfgSetMtu = engineConfig.getMethod("setMtu", Long::class.javaPrimitiveType),
-                cfgSetEnableIpv4 = engineConfig.getMethod("setEnableIpv4", Boolean::class.javaPrimitiveType),
-                cfgSetEnableIpv6 = engineConfig.getMethod("setEnableIpv6", Boolean::class.javaPrimitiveType),
-                cfgSetNetworkSelectionMode = engineConfig.getMethod("setNetworkSelectionMode", String::class.java),
-                cfgSetLogLevel = engineConfig.getMethod("setLogLevel", String::class.java),
-                fdSetAllow = flowDecision.getMethod("setAllow", Boolean::class.javaPrimitiveType),
-                fdSetSessionId = flowDecision.getMethod("setSessionId", String::class.java),
-                fdSetNetworkId = flowDecision.getMethod("setNetworkId", String::class.java),
-                fdSetEffectiveDstIp = flowDecision.getMethod("setEffectiveDstIp", String::class.java),
-                fdSetUploadBps = flowDecision.getMethod("setUploadBps", Long::class.javaPrimitiveType),
-                fdSetDownloadBps = flowDecision.getMethod("setDownloadBps", Long::class.javaPrimitiveType),
-                fdSetReason = flowDecision.getMethod("setReason", String::class.java)
-            )
-            // Touching getEngineInfo triggers gomobile Seq.touch() / System.loadLibrary("gojni")
-            // deterministically so missing native .so errors surface right here.
+            val resolved = resolveMethodsWithoutInit(classLoader)
+            Class.forName(CLASS_NETMERGEENGINE, true, classLoader ?: ReflectiveGoEngineNativeBridge::class.java.classLoader)
+            // Touching getEngineInfo confirms JNI round-trip into Go completes cleanly.
             invokeUnwrapping(resolved.getEngineInfo, null)
             bound = resolved
             return resolved
         }
+    }
+
+    private fun resolveMethodsWithoutInit(loader: ClassLoader?): BoundMethods {
+        val singleton = loadClass(CLASS_NETMERGEENGINE, loader, initialize = false)
+        val engineConfig = loadClass(CLASS_ENGINE_CONFIG, loader, initialize = false)
+        val flowDecision = loadClass(CLASS_FLOW_DECISION, loader, initialize = false)
+        val hostCallback = loadClass(CLASS_HOST_CALLBACK, loader, initialize = false)
+
+        return BoundMethods(
+            singletonClass = singleton,
+            engineConfigClass = engineConfig,
+            flowDecisionClass = flowDecision,
+            hostCallbackInterface = hostCallback,
+            start = singleton.getMethod("start", engineConfig, hostCallback),
+            stop = singleton.getMethod("stop"),
+            isRunning = singleton.getMethod("isRunning"),
+            setNetworks = singleton.getMethod("setNetworks", String::class.java),
+            setNetworkPolicy = singleton.getMethod("setNetworkPolicy", String::class.java),
+            getConfiguredNetworks = singleton.getMethod("getConfiguredNetworks"),
+            getNetworkPolicy = singleton.getMethod("getNetworkPolicy"),
+            defaultNetworkPolicyJson = singleton.getMethod("defaultNetworkPolicyJSON"),
+            defaultEngineConfig = singleton.getMethod("defaultEngineConfig", Long::class.javaPrimitiveType),
+            closeNetworkSessions = singleton.getMethod("closeNetworkSessions", String::class.java),
+            closeSessionById = singleton.getMethod("closeSessionById", String::class.java),
+            getMetrics = singleton.getMethod("getMetrics"),
+            getActiveConnections = singleton.getMethod("getActiveConnections"),
+            getEngineInfo = singleton.getMethod("getEngineInfo"),
+            cfgSetTunFd = engineConfig.getMethod("setTunFd", Long::class.javaPrimitiveType),
+            cfgSetMtu = engineConfig.getMethod("setMtu", Long::class.javaPrimitiveType),
+            cfgSetEnableIpv4 = engineConfig.getMethod("setEnableIpv4", Boolean::class.javaPrimitiveType),
+            cfgSetEnableIpv6 = engineConfig.getMethod("setEnableIpv6", Boolean::class.javaPrimitiveType),
+            cfgSetNetworkSelectionMode = engineConfig.getMethod("setNetworkSelectionMode", String::class.java),
+            cfgSetLogLevel = engineConfig.getMethod("setLogLevel", String::class.java),
+            fdSetAllow = flowDecision.getMethod("setAllow", Boolean::class.javaPrimitiveType),
+            fdSetSessionId = flowDecision.getMethod("setSessionId", String::class.java),
+            fdSetNetworkId = flowDecision.getMethod("setNetworkId", String::class.java),
+            fdSetEffectiveDstIp = flowDecision.getMethod("setEffectiveDstIp", String::class.java),
+            fdSetUploadBps = flowDecision.getMethod("setUploadBps", Long::class.javaPrimitiveType),
+            fdSetDownloadBps = flowDecision.getMethod("setDownloadBps", Long::class.javaPrimitiveType),
+            fdSetReason = flowDecision.getMethod("setReason", String::class.java)
+        )
     }
 
     private fun createHostCallbackProxy(
@@ -290,12 +363,9 @@ class ReflectiveGoEngineNativeBridge(
         return obj
     }
 
-    private fun loadClass(name: String, loader: ClassLoader?): Class<*> {
-        return if (loader != null) {
-            Class.forName(name, true, loader)
-        } else {
-            Class.forName(name)
-        }
+    private fun loadClass(name: String, loader: ClassLoader?, initialize: Boolean = true): Class<*> {
+        val resolvedLoader = loader ?: ReflectiveGoEngineNativeBridge::class.java.classLoader
+        return Class.forName(name, initialize, resolvedLoader)
     }
 
     private fun invokeUnwrapping(method: Method, target: Any?, vararg args: Any?): Any? {

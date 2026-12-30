@@ -1,6 +1,7 @@
 package com.nextgenfix.netmergepro.vpn.engine.go
 
 import com.nextgenfix.netmergepro.model.DetectedNetwork
+import com.nextgenfix.netmergepro.model.LogLevel
 import com.nextgenfix.netmergepro.model.NetMergePreferences
 import com.nextgenfix.netmergepro.model.NetworkType
 import com.nextgenfix.netmergepro.model.SchedulingMode
@@ -18,6 +19,36 @@ import org.json.JSONObject
  * - `NetworkPolicy.pinFlowsToNetwork` is always `true` (single-flow bonding is unsupported).
  */
 object GoEngineConfigMapper {
+
+    const val GO_LOG_LEVEL_MINIMAL = "MINIMAL"
+    const val GO_LOG_LEVEL_STANDARD = "STANDARD"
+    const val GO_LOG_LEVEL_VERBOSE = "VERBOSE"
+
+    private val VALID_GO_LOG_LEVELS = setOf(
+        GO_LOG_LEVEL_MINIMAL,
+        GO_LOG_LEVEL_STANDARD,
+        GO_LOG_LEVEL_VERBOSE
+    )
+
+    /**
+     * Maps NetMergePro's [LogLevel] to the exact enum strings accepted by the frozen
+     * Phase A1.4 Go `EngineConfig.Validate()` contract (`MINIMAL`, `STANDARD`, `VERBOSE`).
+     */
+    fun toGoLogLevel(level: LogLevel?): String = when (level) {
+        LogLevel.MINIMAL -> GO_LOG_LEVEL_MINIMAL
+        LogLevel.STANDARD -> GO_LOG_LEVEL_STANDARD
+        LogLevel.VERBOSE -> GO_LOG_LEVEL_VERBOSE
+        null -> GO_LOG_LEVEL_STANDARD
+    }
+
+    /**
+     * Normalizes any raw log-level string to one of `MINIMAL`, `STANDARD`, or `VERBOSE`,
+     * defaulting to `STANDARD` for null, blank, or unsupported values.
+     */
+    fun normalizeGoLogLevel(raw: String?): String {
+        val normalized = raw?.trim()?.uppercase() ?: return GO_LOG_LEVEL_STANDARD
+        return if (normalized in VALID_GO_LOG_LEVELS) normalized else GO_LOG_LEVEL_STANDARD
+    }
 
     fun toNetworkDescriptorsJson(
         networks: List<DetectedNetwork>,

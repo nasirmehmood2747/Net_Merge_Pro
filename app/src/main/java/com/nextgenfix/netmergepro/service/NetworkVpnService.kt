@@ -135,6 +135,7 @@ class NetworkVpnService : VpnService() {
     internal var engineFactory: ((ParcelFileDescriptor, SocketProtector, UpstreamNetworkProvider) -> VpnForwardingEngineContract)? = null
     internal var goEngineEnabledProvider: () -> Boolean = { BuildConfig.GO_ENGINE_ENABLED }
     internal var goEngineAdapterFactory: ((ParcelFileDescriptor, SocketProtector, UpstreamNetworkProvider) -> GoEngineAdapter)? = null
+    internal var goNativeLibraryPresentCheck: (() -> Boolean)? = null
 
     private fun vpnManager(): VpnManager {
         return (application as NetMergeProApplication).container.vpnManager
@@ -1133,6 +1134,9 @@ class NetworkVpnService : VpnService() {
                     mtu = TUN_MTU,
                     onStatusChanged = { status ->
                         manager.updateGoEngineStatus(status)
+                    },
+                    nativeLibraryPresentCheck = {
+                        goNativeLibraryPresentCheck?.invoke() ?: isGoNativeLibraryPresent()
                     }
                 )
             }
@@ -1175,9 +1179,11 @@ class NetworkVpnService : VpnService() {
             }
         }
         safeStopGoAdapter(adapter)
+        VpnLog.i("GO_ENGINE_STOPPED=${adapter.lastEngineStopped}")
 
         val cancelledDuringProbe = synchronized(serviceLock) { isStopping }
         if (cancelledDuringProbe) {
+            VpnLog.i("GO_FALLBACK_TO_KOTLIN=false reason=cancelled_during_probe")
             VpnLog.w("Stop/destroy requested during Go engine probe; skipping Kotlin fallback")
             return false
         }
@@ -1191,12 +1197,53 @@ class NetworkVpnService : VpnService() {
             lastError = probedStatus.lastError ?: result.exceptionOrNull()?.message
         )
         manager.updateGoEngineStatus(fallbackStatus)
+        VpnLog.i("GO_FALLBACK_TO_KOTLIN=true")
         VpnLog.i(
-            "Go engine Phase B1 probe complete | nativeLoaded=${fallbackStatus.nativeLibraryLoaded} " +
-                "goInitialized=${fallbackStatus.goEngineInitialized} " +
-                "stackInitialized=false forwardingActive=false fallback=Kotlin"
+            "Go engine diagnostic summary | " +
+                "GO_NATIVE_LIBRARY_PRESENT=${adapter.lastNativeLibraryPresent} " +
+                "GO_JAVA_BINDINGS_RESOLVED=${adapter.lastJavaBindingsResolved} " +
+                "GO_NATIVE_LIBRARY_LOADED=${fallbackStatus.nativeLibraryLoaded} " +
+                "GO_ENGINE_INITIALIZED=${fallbackStatus.goEngineInitialized} " +
+                "GO_PACKET_STACK_INITIALIZED=false " +
+                "GO_PACKET_FORWARDING_ACTIVE=false " +
+                "GO_ENGINE_STOPPED=${adapter.lastEngineStopped} " +
+                "GO_FALLBACK_TO_KOTLIN=true"
         )
         return true
+    }
+
+    /**
+     * Truthfully checks whether `libgojni.so` is either extracted in `nativeLibraryDir`
+     * or packaged uncompressed inside the installed APK/splits for one of the device ABIs.
+     */
+    private fun isGoNativeLibraryPresent(): Boolean {
+        val nativeDir = applicationInfo?.nativeLibraryDir
+        if (!nativeDir.isNullOrBlank()) {
+            val extracted = java.io.File(nativeDir, "libgojni.so")
+            if (extracted.isFile && extracted.length() > 0L) {
+                return true
+            }
+        }
+        val apkPaths = buildList {
+            applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { add(it) }
+            applicationInfo?.splitSourceDirs?.filterNotNull()?.filter { it.isNotBlank() }?.let { addAll(it) }
+        }
+        val supportedAbis = Build.SUPPORTED_ABIS.toList().ifEmpty { listOf("arm64-v8a", "x86_64") }
+        apkPaths.forEach { apkPath ->
+            try {
+                java.util.zip.ZipFile(apkPath).use { zip ->
+                    for (abi in supportedAbis) {
+                        val entry = zip.getEntry("lib/$abi/libgojni.so")
+                        if (entry != null && entry.size > 0L) {
+                            return true
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore unreadable split/source paths and continue checking.
+            }
+        }
+        return false
     }
 
     private fun safeStopGoAdapter(adapter: GoEngineAdapter) {

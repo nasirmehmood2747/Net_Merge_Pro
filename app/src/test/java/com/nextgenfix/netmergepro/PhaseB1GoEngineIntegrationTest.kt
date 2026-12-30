@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.nextgenfix.netmergepro.model.ConnectionState
 import com.nextgenfix.netmergepro.model.DetectedNetwork
 import com.nextgenfix.netmergepro.model.GoEngineStatus
+import com.nextgenfix.netmergepro.model.LogLevel
 import com.nextgenfix.netmergepro.model.NetMergePreferences
 import com.nextgenfix.netmergepro.model.NetworkType
 import com.nextgenfix.netmergepro.model.SchedulingMode
@@ -158,8 +159,12 @@ class PhaseB1GoEngineIntegrationTest {
     }
 
     @Test
-    fun featureFlag_isDisabledByDefault() {
-        assertFalse("GO_ENGINE_ENABLED must default to false in Phase B1", BuildConfig.GO_ENGINE_ENABLED)
+    fun featureFlag_enabledOnlyInDebugDiagnosticBuild() {
+        assertEquals(
+            "GO_ENGINE_ENABLED must be enabled only in debug diagnostic builds (false in release)",
+            BuildConfig.DEBUG,
+            BuildConfig.GO_ENGINE_ENABLED
+        )
         val defaultStatus = GoEngineStatus()
         assertFalse(defaultStatus.featureFlagEnabled)
         assertFalse(defaultStatus.nativeLibraryLoaded)
@@ -286,7 +291,7 @@ class PhaseB1GoEngineIntegrationTest {
     @Test
     fun adapter_stopDuringInFlightStartCancelsAndAwaitsWorkerExit() {
         val pipe = fakePipePfd()
-        val executor = Executors.newSingleThreadExecutor()
+        val executor = Executors.newFixedThreadPool(2)
         try {
             val enteredStart = CountDownLatch(1)
             val allowExit = CountDownLatch(1)
@@ -474,6 +479,67 @@ class PhaseB1GoEngineIntegrationTest {
     }
 
     @Test
+    fun logLevelMapping_acceptsOnlyFrozenGoContractValues() {
+        val allowed = setOf("MINIMAL", "STANDARD", "VERBOSE")
+
+        // Default GoEngineConfigSpec and null/default preferences map to STANDARD.
+        assertEquals("STANDARD", GoEngineConfigSpec(tunFd = 10L, mtu = 1500L).logLevel)
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(null))
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(NetMergePreferences().logLevel))
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(LogLevel.fromKey(null)))
+
+        // Normal informational logging preference maps to STANDARD.
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(LogLevel.STANDARD))
+
+        // Explicit MINIMAL and VERBOSE map strictly to uppercase Go enum values.
+        assertEquals("MINIMAL", GoEngineConfigMapper.toGoLogLevel(LogLevel.MINIMAL))
+        assertEquals("VERBOSE", GoEngineConfigMapper.toGoLogLevel(LogLevel.VERBOSE))
+
+        // Every enum entry maps strictly into the frozen Go contract set.
+        LogLevel.entries.forEach { level ->
+            assertTrue(GoEngineConfigMapper.toGoLogLevel(level) in allowed)
+        }
+
+        // Unknown, legacy, blank, or null strings normalize safely to STANDARD.
+        listOf(null, "", "   ", "info", "INFO", "warn", "debug", "TRACE_PAYLOADS", "unknown").forEach { raw ->
+            assertEquals("Expected STANDARD for input=$raw", "STANDARD", GoEngineConfigMapper.normalizeGoLogLevel(raw))
+        }
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(LogLevel.fromKey("info")))
+        assertEquals("STANDARD", GoEngineConfigMapper.toGoLogLevel(LogLevel.fromKey("invalid")))
+        assertEquals("MINIMAL", GoEngineConfigMapper.normalizeGoLogLevel(" minimal "))
+        assertEquals("STANDARD", GoEngineConfigMapper.normalizeGoLogLevel("standard"))
+        assertEquals("VERBOSE", GoEngineConfigMapper.normalizeGoLogLevel(" verbose "))
+    }
+
+    @Test
+    fun adapter_passesOnlyFrozenGoLogLevelsForAllPreferences() {
+        val expectedPairs = listOf(
+            LogLevel.MINIMAL to "MINIMAL",
+            LogLevel.STANDARD to "STANDARD",
+            LogLevel.VERBOSE to "VERBOSE"
+        )
+        expectedPairs.forEach { (prefLevel, expectedGoLevel) ->
+            val pipe = fakePipePfd()
+            try {
+                val api = FakeNativeApi()
+                val adapter = GoEngineAdapter(
+                    originalTunPfd = pipe[0],
+                    socketProtector = fakeProtector(),
+                    upstreamProvider = fakeUpstreamProvider(),
+                    nativeApi = api,
+                    preferencesProvider = { NetMergePreferences(logLevel = prefLevel) },
+                    tunFdDuplicator = { CountingTunFdOwner(fd = 81) }
+                )
+
+                assertTrue(adapter.start().isFailure)
+                assertEquals(expectedGoLevel, api.lastConfig.get()?.logLevel)
+            } finally {
+                pipe.forEach { it.close() }
+            }
+        }
+    }
+
+    @Test
     fun networkVpnService_featureFlagDisabled_keepsKotlinEngineUnchanged() {
         val pipe = fakePipePfd()
         val manager = app().container.vpnManager
@@ -540,6 +606,8 @@ class PhaseB1GoEngineIntegrationTest {
         }
         service.engineFactory = { _, _, _ -> kotlinEngine }
 
+        val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        com.nextgenfix.netmergepro.vpn.engine.VpnLog.testSink = { _, msg -> logs.add(msg) }
         try {
             service.onStartCommand(Intent(app(), NetworkVpnService::class.java).apply {
                 action = NetworkVpnService.ACTION_START
@@ -558,7 +626,19 @@ class PhaseB1GoEngineIntegrationTest {
             assertFalse(status.packetForwardingActive)
             assertTrue(status.fallbackToKotlin)
             assertEquals("Kotlin", status.activeBackendLabel)
+
+            assertTrue(logs.any { it.contains("GO_NATIVE_LIBRARY_PRESENT=true") })
+            assertTrue(logs.any { it.contains("GO_JAVA_BINDINGS_RESOLVED=true") })
+            assertTrue(logs.any { it.contains("GO_NATIVE_LIBRARY_LOADED=true") })
+            assertTrue(logs.any { it.contains("GO_ENGINE_INITIALIZED=true") })
+            assertTrue(logs.any { it.contains("GO_PACKET_STACK_INITIALIZED=false") })
+            assertTrue(logs.any { it.contains("GO_PACKET_FORWARDING_ACTIVE=false") })
+            assertTrue(logs.any { it.contains("GO_ENGINE_STOPPED=true") })
+            assertTrue(logs.any { it.contains("GO_FALLBACK_TO_KOTLIN=true") })
+            assertFalse(logs.any { it.contains("GO_PACKET_FORWARDING_ACTIVE=true") })
+            assertFalse(logs.any { it.contains("GO_PACKET_STACK_INITIALIZED=true") })
         } finally {
+            com.nextgenfix.netmergepro.vpn.engine.VpnLog.testSink = null
             controller.destroy()
             pipe[1].close()
         }
@@ -567,7 +647,7 @@ class PhaseB1GoEngineIntegrationTest {
     @Test
     fun networkVpnService_onDestroyDuringGoStartup_cancelsProbeAndSkipsKotlinFallback() {
         val pipe = fakePipePfd()
-        val executor = Executors.newSingleThreadExecutor()
+        val executor = Executors.newFixedThreadPool(2)
         val manager = app().container.vpnManager
         manager.clearError()
 

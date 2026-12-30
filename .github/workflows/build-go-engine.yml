@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase A1.4)
+name: Build Go NetMerge Engine (Phase B3.1 — gVisor Stack Core)
 
 on:
   workflow_dispatch:
@@ -109,6 +109,7 @@ jobs:
           echo "=== Verifying pinned module versions ==="
           grep "gvisor.dev/gvisor" go.mod
           grep "golang.org/x/mobile" go.mod
+          grep "golang.org/x/sys" go.mod
           echo "=== Verifying golang.org/x/mobile/bind and bind/java resolve ==="
           go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind | tee ci-diagnostics/mobile-bind-paths.txt
           go list -f '{{.ImportPath}} => {{.Dir}}' golang.org/x/mobile/bind/java | tee -a ci-diagnostics/mobile-bind-paths.txt
@@ -119,57 +120,66 @@ jobs:
           set -euo pipefail
           go test -v ./... 2>&1 | tee ci-diagnostics/go-test.log
 
-      - name: Run go test -race
+      - name: Run go test -race (default stub + tun_pump)
         shell: bash
         run: |
           set -euo pipefail
           go test -race -v ./... 2>&1 | tee ci-diagnostics/go-test-race.log
 
-      - name: Run go vet
+      - name: Run go test -race -tags gvisor (Phase B3.1 stack core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -tags gvisor -v ./... 2>&1 | tee ci-diagnostics/go-test-race-gvisor.log
+
+      - name: Run go vet (default + -tags gvisor)
         shell: bash
         run: |
           set -euo pipefail
           go vet ./... 2>&1 | tee ci-diagnostics/go-vet.log
+          go vet -tags gvisor ./... 2>&1 | tee ci-diagnostics/go-vet-gvisor.log
 
-      - name: Verify gVisor compile-only dependency graph (-tags gvisor)
+      - name: Verify gVisor stack core build (-tags gvisor)
         shell: bash
         run: |
           set -euo pipefail
-          go build -tags gvisor ./... 2>&1 | tee ci-diagnostics/gvisor-compile-only.log
+          go build -tags gvisor ./... 2>&1 | tee ci-diagnostics/gvisor-build.log
 
-      - name: Generate gobind Java bindings and validate API contract
+      - name: Generate gobind Java bindings (-tags gvisor) and validate API contract
         shell: bash
         run: |
           set -euo pipefail
           TMP_BIND="$(mktemp -d)"
           trap 'rm -rf "${TMP_BIND}"' EXIT
-          echo "=== Running gobind -lang=go,java ==="
-          gobind -lang=go,java -outdir="${TMP_BIND}" github.com/nextgenfix/netmergeengine 2>&1 | tee ci-diagnostics/gobind-preflight.log
+          echo "=== Running gobind -lang=go,java -tags gvisor ==="
+          gobind -lang=go,java -tags=gvisor -outdir="${TMP_BIND}" github.com/nextgenfix/netmergeengine 2>&1 | tee ci-diagnostics/gobind-preflight.log
           echo "=== Generated Java binding files ==="
           find "${TMP_BIND}/java" -type f | sort | tee ci-diagnostics/gobind-java-files.txt
           cp -R "${TMP_BIND}/java/." ci-diagnostics/gobind-java/
           echo "=== Validating Java API contract, skip allowlist & javac compilation ==="
           ./scripts/validate_java_api.sh --require-javac --android-api "${ANDROID_API}" ci-diagnostics/gobind-java 2>&1 | tee ci-diagnostics/java-api-contract.log
 
-      - name: Build ARM64 AAR (arm64-v8a) and verify 16 KB ELF alignment
+      - name: Build ARM64 AAR (arm64-v8a, -tags gvisor) and verify 16 KB ELF alignment
         shell: bash
         env:
           TARGETS: "android/arm64"
           AAR_NAME: "netmergeengine-arm64-v8a.aar"
           ANDROID_API: ${{ env.ANDROID_API }}
           NDK_VERSION: ${{ env.NDK_VERSION }}
+          GO_TAGS: "gvisor"
           SKIP_GO_CHECKS: "1"
         run: |
           set -euo pipefail
           ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-arm64-v8a.log
 
-      - name: Build x86_64 AAR (x86_64) and verify 16 KB ELF alignment
+      - name: Build x86_64 AAR (x86_64, -tags gvisor) and verify 16 KB ELF alignment
         shell: bash
         env:
           TARGETS: "android/amd64"
           AAR_NAME: "netmergeengine-x86_64.aar"
           ANDROID_API: ${{ env.ANDROID_API }}
           NDK_VERSION: ${{ env.NDK_VERSION }}
+          GO_TAGS: "gvisor"
           SKIP_GO_CHECKS: "1"
         run: |
           set -euo pipefail
@@ -197,18 +207,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.4-diagnostics
+          name: netmergeengine-phase-b3.1-diagnostics
           if-no-files-found: warn
           path: |
             go/netmergeengine/go.sum
             go/netmergeengine/go.mod
             go/netmergeengine/ci-diagnostics/
 
-      - name: Upload verified Phase A1.4 release artifacts (only on full success)
+      - name: Upload verified Phase B3.1 release artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-a1.4-artifacts
+          name: netmergeengine-phase-b3.1-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar

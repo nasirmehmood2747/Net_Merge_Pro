@@ -17,6 +17,7 @@ set -euo pipefail
 #   OUT_DIR        (default: dist)
 #   AAR_NAME       (default: netmergeengine-arm64-v8a.aar)
 #   NDK_VERSION    (default: 28.2.13676358)          Android NDK r28c (16 KB page-size default)
+#   GO_TAGS        (default: gvisor)                 build tags passed to go vet/test/gomobile bind
 #   SKIP_GO_CHECKS (default: 0)                      set to 1 in CI when checks already ran separately
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +27,7 @@ ANDROID_API="${ANDROID_API:-29}"
 OUT_DIR="${OUT_DIR:-${MODULE_DIR}/dist}"
 AAR_NAME="${AAR_NAME:-netmergeengine-arm64-v8a.aar}"
 NDK_VERSION="${NDK_VERSION:-28.2.13676358}"
+GO_TAGS="${GO_TAGS:-gvisor}"
 SKIP_GO_CHECKS="${SKIP_GO_CHECKS:-0}"
 
 require_cmd() {
@@ -98,19 +100,22 @@ if [[ "${SKIP_GO_CHECKS}" != "1" ]]; then
   echo "=== Running Go dependency verification, vet, and race-enabled unit tests ==="
   go mod verify
   go vet ./...
+  go vet -tags "${GO_TAGS}" ./...
   go test -race -v ./...
+  go test -race -tags "${GO_TAGS}" -v ./...
 
-  echo "=== Verifying gVisor module graph (-tags gvisor) ==="
-  go build -tags gvisor ./...
+  echo "=== Verifying gVisor stack core build (-tags ${GO_TAGS}) ==="
+  go build -tags "${GO_TAGS}" ./...
 fi
 
-echo "=== Building Android AAR via gomobile bind (${TARGETS}) ==="
+echo "=== Building Android AAR via gomobile bind (${TARGETS}, tags=${GO_TAGS}) ==="
 # Pass 16 KB page-size linker flag through both CGO_LDFLAGS and Go's -extldflags.
 # Actual compliance is NEVER assumed from flags — verify_elf_16k.sh inspects the output .so files.
 export CGO_ENABLED=1
 export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
 
 gomobile bind -v \
+  -tags "${GO_TAGS}" \
   -androidapi "${ANDROID_API}" \
   -target="${TARGETS}" \
   -trimpath \
@@ -138,4 +143,4 @@ echo "${NEW_SUM}" >> "${OUT_DIR}/SHA256SUMS.txt"
 cat "${OUT_DIR}/SHA256SUMS.txt"
 
 echo "Build complete: ${OUT_DIR}/${AAR_NAME}"
-echo "NOTE: Phase A1.4 artifact is NOT wired into app/libs/ until Phase B integration and device verification."
+echo "NOTE: Phase B3.1 artifact (tags=${GO_TAGS}) is NOT copied into app/libs/ until CI & review approve."

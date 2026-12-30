@@ -10,7 +10,11 @@ require (
 	// Retained across `go mod tidy` via tools.go (//go:build tools).
 	golang.org/x/mobile v0.0.0-20260209203831-923679eb55af
 
+	// Portable syscall wrappers (Dup, Pipe2, Poll, CloseOnExec) across Linux & Android arm64/amd64.
+	// Already pinned in go.sum; promoted to direct require for tun_pump.go.
+	golang.org/x/sys v0.41.0
+
 	// Verified pseudo-version from github.com/google/gvisor (Apache-2.0).
-	// Currently blank-imported only under //go:build gvisor (no runtime stack integration yet).
+	// Phase B3.1 uses gVisor for the IPv4-only stack core & TUN pump under //go:build gvisor.
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
 )

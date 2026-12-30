@@ -182,25 +182,35 @@ func TestSetNetworksAndPolicyValidation(t *testing.T) {
 
 func TestDefaultPhaseA1EngineReportsHonestUnimplementedState(t *testing.T) {
 	cb := &fakeCallback{}
-	eng := NewEngine(nil)
+	stubEng := NewEngine(phaseA1UnimplementedFactory)
 
-	err := eng.Start(DefaultEngineConfig(10), cb)
+	err := stubEng.Start(DefaultEngineConfig(10), cb)
 	if !errors.Is(err, ErrForwardingNotEnabled) {
-		t.Fatalf("expected ErrForwardingNotEnabled, got %v", err)
+		t.Fatalf("expected ErrForwardingNotEnabled from stub factory, got %v", err)
 	}
-	if eng.IsRunning() {
-		t.Fatalf("Phase A1 engine must never report running")
+	if stubEng.IsRunning() {
+		t.Fatalf("stub engine must never report running")
+	}
+
+	if !isGVisorBuild {
+		defaultEng := NewEngine(nil)
+		if defErr := defaultEng.Start(DefaultEngineConfig(10), cb); !errors.Is(defErr, ErrForwardingNotEnabled) {
+			t.Fatalf("expected ErrForwardingNotEnabled from non-gVisor NewEngine(nil), got %v", defErr)
+		}
+		if defaultEng.IsRunning() {
+			t.Fatalf("Phase A1 engine must never report running")
+		}
 	}
 
 	var snap MetricsSnapshot
-	if err := json.Unmarshal([]byte(eng.GetMetrics()), &snap); err != nil {
+	if err := json.Unmarshal([]byte(stubEng.GetMetrics()), &snap); err != nil {
 		t.Fatalf("invalid metrics JSON: %v", err)
 	}
 	if snap.IsRunning || snap.ForwardingImplemented {
 		t.Fatalf("unexpected running/forwarding flags: %+v", snap)
 	}
 	if snap.TunPacketsReceived != 0 || snap.BytesReceived != 0 || snap.BytesTransmitted != 0 {
-		t.Fatalf("Phase A1 counters must remain strictly zero: %+v", snap)
+		t.Fatalf("counters must remain strictly zero without live forwarding: %+v", snap)
 	}
 	if snap.EngineErrors < 1 {
 		t.Fatalf("expected EngineErrors >= 1 after rejected Start, got %d", snap.EngineErrors)
@@ -211,7 +221,10 @@ func TestDefaultPhaseA1EngineReportsHonestUnimplementedState(t *testing.T) {
 		t.Fatalf("invalid engine info JSON: %v", err)
 	}
 	if info.ForwardingImplemented {
-		t.Fatalf("EngineInfo must honestly report ForwardingImplemented=false in Phase A1")
+		t.Fatalf("EngineInfo must honestly report ForwardingImplemented=false in Phase A1.4 / B3.1")
+	}
+	if info.SupportsIpv6 {
+		t.Fatalf("EngineInfo must honestly report SupportsIpv6=false in Phase B3.1")
 	}
 	if info.ApplicationIdTarget != "com.nextgenfix.netmergepro" {
 		t.Fatalf("unexpected applicationIdTarget: %s", info.ApplicationIdTarget)
