@@ -137,6 +137,7 @@ func TestTunPumpIPv4InboundOutboundAndIPv6DropAccounting(t *testing.T) {
 
 	receivedCh := make(chan []byte, 4)
 	outboundCh := make(chan []byte, 4)
+	releasedCh := make(chan struct{}, 1)
 	var released atomic.Int32
 
 	pump, err := newTunPump(tunFd, tunPumpConfig{
@@ -153,7 +154,13 @@ func TestTunPumpIPv4InboundOutboundAndIPv6DropAccounting(t *testing.T) {
 				case <-ctx.Done():
 					return nil, nil
 				case pkt := <-outboundCh:
-					return pkt, func() { released.Add(1) }
+					return pkt, func() {
+						released.Add(1)
+						select {
+						case releasedCh <- struct{}{}:
+						default:
+						}
+					}
 				}
 			},
 		},
@@ -198,6 +205,17 @@ func TestTunPumpIPv4InboundOutboundAndIPv6DropAccounting(t *testing.T) {
 		t.Fatalf("outbound IPv4 packet mismatch")
 	}
 
+	// Wait for writeLoop to finish post-write accounting and release the buffer
+	// (defer release runs strictly after outbound counters are updated).
+	select {
+	case <-releasedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for outbound buffer release")
+	}
+
+	// Stop before snapshotting to establish a happens-before barrier with worker exit.
+	pump.Stop()
+
 	snap := metrics.Snapshot()
 	if snap.TunPacketsReceived != 3 || snap.Ipv4PacketsReceived != 1 || snap.Ipv6PacketsReceived != 1 {
 		t.Fatalf("unexpected inbound counters: %+v", snap)
@@ -205,8 +223,8 @@ func TestTunPumpIPv4InboundOutboundAndIPv6DropAccounting(t *testing.T) {
 	if snap.PacketsDropped != 2 {
 		t.Fatalf("expected 2 drops (1 IPv6 + 1 truncated IPv4), got %d", snap.PacketsDropped)
 	}
-	if snap.PacketsWrittenToTun != 1 || released.Load() != 1 {
-		t.Fatalf("expected 1 outbound write and 1 release, got written=%d released=%d", snap.PacketsWrittenToTun, released.Load())
+	if snap.PacketsWrittenToTun != 1 || pump.outboundCount.Load() != 1 || released.Load() != 1 {
+		t.Fatalf("expected 1 outbound write and 1 release, got written=%d outbound=%d released=%d", snap.PacketsWrittenToTun, pump.outboundCount.Load(), released.Load())
 	}
 }
 
@@ -333,5 +351,85 @@ func TestTunPumpPanicContainmentAndRepeatedStartStop(t *testing.T) {
 		if p.dupClosedCount.Load() != 1 {
 			t.Fatalf("cycle %d expected dupFd closed once", i)
 		}
+	}
+}
+
+func TestTunPumpOutboundBufferReleasedOnceOnEmptyAndError(t *testing.T) {
+	tunFd, peerFd := makeDgramSocketPair(t)
+	metrics := &MetricsCollector{}
+
+	type outboundItem struct {
+		data    []byte
+		release func()
+	}
+	outboundCh := make(chan outboundItem, 4)
+
+	var emptyReleased, errReleased, nilDataReleased atomic.Int32
+	emptyDone := make(chan struct{}, 1)
+	errDone := make(chan struct{}, 1)
+
+	pump, err := newTunPump(tunFd, tunPumpConfig{
+		mtu:              DefaultMTU,
+		inboundQueueSize: 4,
+		metrics:          metrics,
+		callbacks: tunPumpCallbacks{
+			readOutbound: func(ctx context.Context) ([]byte, func()) {
+				select {
+				case <-ctx.Done():
+					return nil, func() { nilDataReleased.Add(1) }
+				case item := <-outboundCh:
+					return item.data, item.release
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("newTunPump failed: %v", err)
+	}
+	if err := pump.Start(); err != nil {
+		t.Fatalf("pump.Start failed: %v", err)
+	}
+	defer pump.Stop()
+
+	// 1. Non-nil empty slice: released exactly once, never written or counted.
+	outboundCh <- outboundItem{
+		data: []byte{},
+		release: func() {
+			emptyReleased.Add(1)
+			emptyDone <- struct{}{}
+		},
+	}
+	select {
+	case <-emptyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for empty-slice buffer release")
+	}
+
+	// 2. Write error on closed peer socket: released exactly once, never counted.
+	_ = unix.Close(peerFd)
+	outboundCh <- outboundItem{
+		data: makeIPv4Packet([4]byte{1, 1, 1, 1}, [4]byte{10, 89, 0, 2}, 17, []byte("err-v4")),
+		release: func() {
+			errReleased.Add(1)
+			errDone <- struct{}{}
+		},
+	}
+	select {
+	case <-errDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for error-path buffer release")
+	}
+
+	pump.Stop()
+
+	snap := metrics.Snapshot()
+	if snap.PacketsWrittenToTun != 0 || pump.outboundCount.Load() != 0 {
+		t.Fatalf("expected 0 written packets on empty/error paths, got written=%d outbound=%d", snap.PacketsWrittenToTun, pump.outboundCount.Load())
+	}
+	if emptyReleased.Load() != 1 || errReleased.Load() != 1 {
+		t.Fatalf("expected each buffer released exactly once, got empty=%d err=%d", emptyReleased.Load(), errReleased.Load())
+	}
+	if nilDataReleased.Load() > 1 {
+		t.Fatalf("expected nil-data shutdown release <= 1, got %d", nilDataReleased.Load())
 	}
 }

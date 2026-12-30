@@ -365,21 +365,34 @@ func (p *tunPump) runWriteLoop() {
 			}
 			return
 		}
-		err := p.writeFullWithWake(pollFds, data)
-		if release != nil {
-			release()
-		}
+		err := p.writeOneOutbound(pollFds, data, release)
 		if err != nil {
 			if !p.isStopped() && !errors.Is(err, errTunPumpStopped) {
 				p.recordError(fmt.Sprintf("tunPump write error: %v", err))
 			}
 			return
 		}
-		p.outboundCount.Add(1)
-		if p.metrics != nil {
-			p.metrics.packetsWrittenToTun.Add(1)
-		}
 	}
+}
+
+// writeOneOutbound writes one outbound packet, updates outbound counters on success,
+// and guarantees release is called exactly once (on success, zero-length skip, error,
+// shutdown, or panic) strictly after counters are updated.
+func (p *tunPump) writeOneOutbound(pollFds []unix.PollFd, data []byte, release func()) error {
+	if release != nil {
+		defer release()
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if err := p.writeFullWithWake(pollFds, data); err != nil {
+		return err
+	}
+	p.outboundCount.Add(1)
+	if p.metrics != nil {
+		p.metrics.packetsWrittenToTun.Add(1)
+	}
+	return nil
 }
 
 func (p *tunPump) writeFullWithWake(pollFds []unix.PollFd, data []byte) error {
