@@ -83,6 +83,7 @@ type tunPump struct {
 	closeFdsOnce       sync.Once
 
 	dupClosedCount atomic.Int32
+	activeWorkers  atomic.Int32
 	queueDrops     atomic.Int64
 	ipv6Drops      atomic.Int64
 	invalidDrops   atomic.Int64
@@ -145,6 +146,7 @@ func (p *tunPump) Start() error {
 		return errTunPumpRunning
 	}
 	p.started = true
+	p.activeWorkers.Add(3)
 	p.wg.Add(3)
 	p.mu.Unlock()
 
@@ -220,6 +222,7 @@ func (p *tunPump) recoverWorker(name string) {
 
 func (p *tunPump) runReadLoop() {
 	defer p.wg.Done()
+	defer p.activeWorkers.Add(-1)
 	defer p.recoverWorker("readLoop")
 
 	buf := make([]byte, p.maxReadSize)
@@ -325,6 +328,7 @@ func (p *tunPump) handleInboundPacket(raw []byte) {
 
 func (p *tunPump) runInjectLoop() {
 	defer p.wg.Done()
+	defer p.activeWorkers.Add(-1)
 	defer p.recoverWorker("injectLoop")
 
 	for {
@@ -345,6 +349,7 @@ func (p *tunPump) runInjectLoop() {
 
 func (p *tunPump) runWriteLoop() {
 	defer p.wg.Done()
+	defer p.activeWorkers.Add(-1)
 	defer p.recoverWorker("writeLoop")
 
 	if p.cb.readOutbound == nil {

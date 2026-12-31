@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,5 +166,180 @@ func TestGVisorStackConcurrentStartStopAndRepeatCycles(t *testing.T) {
 		if eng.IsRunning() {
 			t.Fatalf("cycle %d left engine running after concurrent Stop", cycle)
 		}
+	}
+}
+
+// Test B (Phase B3.1.1): Continuous InjectInbound + concurrent Stop.
+// Verifies shutdown completes without deadlock/panic/race/leak, ep.Close() executes
+// strictly once after all pump workers exit, and no InjectInbound runs after closure.
+func TestGVisorStackContinuousInjectInboundAndConcurrentStop(t *testing.T) {
+	goroutinesBefore := runtime.NumGoroutine()
+	v4 := makeIPv4Packet([4]byte{10, 89, 0, 2}, [4]byte{1, 1, 1, 1}, 17, []byte("stress-v4"))
+
+	for cycle := 0; cycle < 5; cycle++ {
+		tunFd, peerFd := makeDgramSocketPair(t)
+		cb := &fakeCallback{}
+		metrics := &MetricsCollector{}
+		sessions := newSessionRegistry()
+		policy := newPolicyStore()
+
+		ps, err := newGVisorPacketStack(*DefaultEngineConfig(tunFd), cb, metrics, sessions, policy)
+		if err != nil {
+			t.Fatalf("cycle %d newGVisorPacketStack failed: %v", cycle, err)
+		}
+		gs := ps.(*gVisorPacketStack)
+
+		var injectedCount atomic.Int64
+		injectActive := make(chan struct{})
+		var activeOnce sync.Once
+		gs.onInjectedHook = func() {
+			if injectedCount.Add(1) >= 5 {
+				activeOnce.Do(func() { close(injectActive) })
+			}
+		}
+
+		if err := gs.Start(); err != nil {
+			t.Fatalf("cycle %d gs.Start failed: %v", cycle, err)
+		}
+
+		stopFeed := make(chan struct{})
+		var feedWg sync.WaitGroup
+		feedWg.Add(1)
+		go func() {
+			defer feedWg.Done()
+			for {
+				select {
+				case <-stopFeed:
+					return
+				default:
+					err := unix.Send(peerFd, v4, unix.MSG_DONTWAIT)
+					if err != nil {
+						if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+							runtime.Gosched()
+							continue
+						}
+						return
+					}
+				}
+			}
+		}()
+
+		select {
+		case <-injectActive:
+		case <-time.After(2 * time.Second):
+			close(stopFeed)
+			feedWg.Wait()
+			_ = gs.Stop()
+			t.Fatalf("cycle %d timed out waiting for active InjectInbound traffic", cycle)
+		}
+
+		// Trigger 4 concurrent Stop() calls while injection is actively running.
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			var stopWg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				stopWg.Add(1)
+				go func() {
+					defer stopWg.Done()
+					_ = gs.Stop()
+				}()
+			}
+			stopWg.Wait()
+		}()
+
+		select {
+		case <-stopDone:
+		case <-time.After(2 * time.Second):
+			close(stopFeed)
+			t.Fatalf("cycle %d concurrent Stop() deadlocked during active InjectInbound", cycle)
+		}
+
+		close(stopFeed)
+		feedDone := make(chan struct{})
+		go func() {
+			defer close(feedDone)
+			feedWg.Wait()
+		}()
+		select {
+		case <-feedDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("cycle %d feeder goroutine did not exit", cycle)
+		}
+
+		if gs.pump.activeWorkers.Load() != 0 {
+			t.Fatalf("cycle %d expected 0 active workers after Stop, got %d", cycle, gs.pump.activeWorkers.Load())
+		}
+		if gs.endpointCloseCount.Load() != 1 {
+			t.Fatalf("cycle %d expected ep.Close() strictly once, got %d", cycle, gs.endpointCloseCount.Load())
+		}
+		if !gs.endpointClosed.Load() {
+			t.Fatalf("cycle %d expected endpointClosed == true", cycle)
+		}
+		if gs.injectAfterClose.Load() != 0 {
+			t.Fatalf("cycle %d saw %d InjectInbound attempts after endpoint closure", cycle, gs.injectAfterClose.Load())
+		}
+		if gs.pump.dupClosedCount.Load() != 1 {
+			t.Fatalf("cycle %d expected dupFd closed once, got %d", cycle, gs.pump.dupClosedCount.Load())
+		}
+		if gs.IsForwardingImplemented() {
+			t.Fatalf("cycle %d ForwardingImplemented must remain false in Phase B3.1.1", cycle)
+		}
+		if snap := metrics.Snapshot(); snap.EngineErrors != 0 {
+			t.Fatalf("cycle %d unexpected recovered engine errors: %d", cycle, snap.EngineErrors)
+		}
+		if _, err := unix.FcntlInt(uintptr(tunFd), unix.F_GETFL, 0); err != nil {
+			t.Fatalf("cycle %d original Kotlin-owned tunFd must remain open: %v", cycle, err)
+		}
+
+		// Calling injectInboundIPv4 directly after Stop must be safely ignored without touching ep.
+		gs.injectInboundIPv4(v4)
+		if gs.injectAfterClose.Load() != 1 {
+			t.Fatalf("cycle %d expected post-close inject guard to reject call, got %d", cycle, gs.injectAfterClose.Load())
+		}
+	}
+
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for runtime.NumGoroutine() > goroutinesBefore+1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if got := runtime.NumGoroutine(); got > goroutinesBefore+1 {
+		t.Fatalf("possible goroutine leak: before=%d after=%d", goroutinesBefore, got)
+	}
+}
+
+func TestGVisorStackPendingOutboundDrainedBeforeClose(t *testing.T) {
+	tunFd, _ := makeDgramSocketPair(t)
+	ps, err := newGVisorPacketStack(*DefaultEngineConfig(tunFd), &fakeCallback{}, &MetricsCollector{}, newSessionRegistry(), newPolicyStore())
+	if err != nil {
+		t.Fatalf("newGVisorPacketStack failed: %v", err)
+	}
+	gs := ps.(*gVisorPacketStack)
+
+	for i := 0; i < 2; i++ {
+		outPkt := makeIPv4Packet([4]byte{1, 1, 1, 1}, [4]byte{10, 89, 0, 2}, 17, []byte("queued"))
+		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(outPkt),
+		})
+		var list stack.PacketBufferList
+		list.PushBack(pkb)
+		written, tcpErr := gs.endpoint.WritePackets(list)
+		pkb.DecRef()
+		if tcpErr != nil || written != 1 {
+			t.Fatalf("enqueue %d failed: written=%d err=%v", i, written, tcpErr)
+		}
+	}
+
+	if err := gs.Stop(); err != nil {
+		t.Fatalf("gs.Stop failed: %v", err)
+	}
+	if gs.drainedOutboundCount.Load() != 2 {
+		t.Fatalf("expected 2 pending outbound PacketBuffers drained before Close, got %d", gs.drainedOutboundCount.Load())
+	}
+	if gs.endpointCloseCount.Load() != 1 {
+		t.Fatalf("expected ep.Close() strictly once, got %d", gs.endpointCloseCount.Load())
+	}
+	if !gs.endpointClosed.Load() {
+		t.Fatalf("expected endpointClosed == true")
 	}
 }

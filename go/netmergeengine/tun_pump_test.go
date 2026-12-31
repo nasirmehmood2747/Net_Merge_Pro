@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -431,5 +433,126 @@ func TestTunPumpOutboundBufferReleasedOnceOnEmptyAndError(t *testing.T) {
 	}
 	if nilDataReleased.Load() > 1 {
 		t.Fatalf("expected nil-data shutdown release <= 1, got %d", nilDataReleased.Load())
+	}
+}
+
+func fillSocketSendBuffer(t *testing.T, tunFd, peerFd int) {
+	t.Helper()
+	_ = unix.SetsockoptInt(tunFd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+	_ = unix.SetsockoptInt(peerFd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4096)
+	filler := makeIPv4Packet([4]byte{10, 89, 0, 1}, [4]byte{10, 89, 0, 2}, 17, make([]byte, 1200))
+	for i := 0; i < 4096; i++ {
+		err := unix.Send(tunFd, filler, unix.MSG_DONTWAIT)
+		if err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				return
+			}
+			t.Fatalf("unexpected error while filling socket buffer on iter %d: %v", i, err)
+		}
+	}
+	t.Fatalf("failed to fill socket send buffer within 4096 datagrams")
+}
+
+// Test A (Phase B3.1.1): Blocked outbound write + concurrent Stop.
+// Uses MSG_DONTWAIT strictly per-syscall to fill the socketpair without ever mutating
+// the shared O_NONBLOCK flag, ensuring writeFullWithWake blocks on unix.Poll(POLLOUT).
+func TestTunPumpBlockedOutboundWriteAndConcurrentStop(t *testing.T) {
+	goroutinesBefore := runtime.NumGoroutine()
+
+	for cycle := 0; cycle < 5; cycle++ {
+		tunFd, peerFd := makeDgramSocketPair(t)
+		origFlagsBefore, err := unix.FcntlInt(uintptr(tunFd), unix.F_GETFL, 0)
+		if err != nil {
+			t.Fatalf("cycle %d F_GETFL before failed: %v", cycle, err)
+		}
+
+		fillSocketSendBuffer(t, tunFd, peerFd)
+
+		origFlagsAfterFill, err := unix.FcntlInt(uintptr(tunFd), unix.F_GETFL, 0)
+		if err != nil {
+			t.Fatalf("cycle %d F_GETFL after fill failed: %v", cycle, err)
+		}
+		if origFlagsAfterFill != origFlagsBefore {
+			t.Fatalf("cycle %d filler mutated O_NONBLOCK: before=0x%x after=0x%x", cycle, origFlagsBefore, origFlagsAfterFill)
+		}
+
+		metrics := &MetricsCollector{}
+		blockedPkt := makeIPv4Packet([4]byte{1, 1, 1, 1}, [4]byte{10, 89, 0, 2}, 17, make([]byte, 1200))
+
+		dispatched := make(chan struct{})
+		var dispatchOnce sync.Once
+		var sentOnce atomic.Bool
+		var released atomic.Int32
+
+		pump, err := newTunPump(tunFd, tunPumpConfig{
+			mtu:              DefaultMTU,
+			inboundQueueSize: 4,
+			metrics:          metrics,
+			callbacks: tunPumpCallbacks{
+				readOutbound: func(ctx context.Context) ([]byte, func()) {
+					if sentOnce.CompareAndSwap(false, true) {
+						dispatchOnce.Do(func() { close(dispatched) })
+						return blockedPkt, func() { released.Add(1) }
+					}
+					<-ctx.Done()
+					return nil, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("cycle %d newTunPump failed: %v", cycle, err)
+		}
+		if err := pump.Start(); err != nil {
+			t.Fatalf("cycle %d pump.Start failed: %v", cycle, err)
+		}
+
+		// Wait deterministically until writeLoop has accepted blockedPkt.
+		select {
+		case <-dispatched:
+		case <-time.After(2 * time.Second):
+			pump.Stop()
+			t.Fatalf("cycle %d timed out waiting for outbound packet dispatch", cycle)
+		}
+
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			pump.Stop()
+		}()
+
+		select {
+		case <-stopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("cycle %d Stop() deadlocked while outbound write was blocked", cycle)
+		}
+
+		if released.Load() != 1 {
+			t.Fatalf("cycle %d expected blocked packet released strictly once, got %d", cycle, released.Load())
+		}
+		snap := metrics.Snapshot()
+		if snap.PacketsWrittenToTun != 0 || pump.outboundCount.Load() != 0 {
+			t.Fatalf("cycle %d blocked packet must not count as written: written=%d outbound=%d", cycle, snap.PacketsWrittenToTun, pump.outboundCount.Load())
+		}
+		if pump.activeWorkers.Load() != 0 {
+			t.Fatalf("cycle %d expected 0 active workers after Stop, got %d", cycle, pump.activeWorkers.Load())
+		}
+		if pump.dupClosedCount.Load() != 1 {
+			t.Fatalf("cycle %d expected dupFd closed once, got %d", cycle, pump.dupClosedCount.Load())
+		}
+		origFlagsAfterStop, err := unix.FcntlInt(uintptr(tunFd), unix.F_GETFL, 0)
+		if err != nil {
+			t.Fatalf("cycle %d original tunFd closed or invalid after Stop: %v", cycle, err)
+		}
+		if origFlagsAfterStop != origFlagsBefore {
+			t.Fatalf("cycle %d Stop mutated shared O_NONBLOCK: before=0x%x after=0x%x", cycle, origFlagsBefore, origFlagsAfterStop)
+		}
+	}
+
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for runtime.NumGoroutine() > goroutinesBefore+1 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if got := runtime.NumGoroutine(); got > goroutinesBefore+1 {
+		t.Fatalf("possible goroutine leak: before=%d after=%d", goroutinesBefore, got)
 	}
 }

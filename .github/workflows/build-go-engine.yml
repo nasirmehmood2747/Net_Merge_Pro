@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase B3.1 — gVisor Stack Core)
+name: Build Go NetMerge Engine (Phase B3.1.1 — TUN Lifecycle Hardening)
 
 on:
   workflow_dispatch:
@@ -139,10 +139,11 @@ jobs:
           go vet ./... 2>&1 | tee ci-diagnostics/go-vet.log
           go vet -tags gvisor ./... 2>&1 | tee ci-diagnostics/go-vet-gvisor.log
 
-      - name: Verify gVisor stack core build (-tags gvisor)
+      - name: Verify default and gVisor stack core builds
         shell: bash
         run: |
           set -euo pipefail
+          go build ./... 2>&1 | tee ci-diagnostics/default-build.log
           go build -tags gvisor ./... 2>&1 | tee ci-diagnostics/gvisor-build.log
 
       - name: Generate gobind Java bindings (-tags gvisor) and validate API contract
@@ -171,6 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-arm64-v8a.log
+          ./scripts/verify_elf_16k.sh --expect-abi arm64-v8a dist/netmergeengine-arm64-v8a.aar 2>&1 | tee ci-diagnostics/elf-arm64-v8a.log
 
       - name: Build x86_64 AAR (x86_64, -tags gvisor) and verify 16 KB ELF alignment
         shell: bash
@@ -184,6 +186,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build_android_arm64.sh 2>&1 | tee ci-diagnostics/build-x86_64.log
+          ./scripts/verify_elf_16k.sh --expect-abi x86_64 dist/netmergeengine-x86_64.aar 2>&1 | tee ci-diagnostics/elf-x86_64.log
 
       - name: Generate dependency, license, and native-library linkage report
         shell: bash
@@ -207,18 +210,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-b3.1-diagnostics
+          name: netmergeengine-phase-b3.1.1-diagnostics
           if-no-files-found: warn
           path: |
             go/netmergeengine/go.sum
             go/netmergeengine/go.mod
             go/netmergeengine/ci-diagnostics/
 
-      - name: Upload verified Phase B3.1 release artifacts (only on full success)
+      - name: Upload verified Phase B3.1.1 release artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-b3.1-artifacts
+          name: netmergeengine-phase-b3.1.1-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar
@@ -229,3 +232,6 @@ jobs:
             go/netmergeengine/DEPENDENCIES.md
             go/netmergeengine/REPRODUCIBILITY.md
             go/netmergeengine/ci-diagnostics/dependency-report.txt
+            go/netmergeengine/ci-diagnostics/elf-arm64-v8a.log
+            go/netmergeengine/ci-diagnostics/elf-x86_64.log
+            go/netmergeengine/ci-diagnostics/verified-summary.txt

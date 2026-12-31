@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -67,6 +68,14 @@ type gVisorPacketStack struct {
 	started  bool
 	stopped  bool
 	stopOnce sync.Once
+
+	injectMu             sync.RWMutex
+	endpointClosed       atomic.Bool
+	closeEndpointOnce    sync.Once
+	endpointCloseCount   atomic.Int32
+	injectAfterClose     atomic.Int64
+	drainedOutboundCount atomic.Int64
+	onInjectedHook       func()
 }
 
 func newGVisorPacketStack(
@@ -144,6 +153,16 @@ func newGVisorPacketStack(
 		},
 	})
 
+	gs := &gVisorPacketStack{
+		cfg:      config,
+		cb:       callback,
+		metrics:  metrics,
+		sessions: sessions,
+		policy:   policy,
+		netstack: s,
+		endpoint: ep,
+	}
+
 	pump, err := newTunPump(config.TunFd, tunPumpConfig{
 		mtu:              config.Mtu,
 		inboundQueueSize: defaultPacketQueueSize,
@@ -151,7 +170,7 @@ func newGVisorPacketStack(
 		callback:         callback,
 		callbacks: tunPumpCallbacks{
 			onInboundIPv4: func(raw []byte) {
-				injectIPv4Packet(ep, raw)
+				gs.injectInboundIPv4(raw)
 			},
 			readOutbound: func(ctx context.Context) ([]byte, func()) {
 				pkt := ep.ReadContext(ctx)
@@ -168,38 +187,63 @@ func newGVisorPacketStack(
 					pkt.DecRef()
 				}
 			},
-			onWakeClose: func() {
-				ep.Close()
-			},
+			// Do NOT call ep.Close() from onWakeClose: channel.Endpoint.ReadContext(ctx)
+			// unblocks directly on ctx cancellation, so closing the endpoint only after
+			// pump.Stop() completes wg.Wait() guarantees zero InjectInbound/ReadContext
+			// access during or after endpoint closure.
 		},
 	})
 	if err != nil {
-		ep.Close()
+		gs.closeEndpoint()
 		s.Destroy()
+		s.Wait()
 		return nil, err
 	}
-
-	return &gVisorPacketStack{
-		cfg:      config,
-		cb:       callback,
-		metrics:  metrics,
-		sessions: sessions,
-		policy:   policy,
-		netstack: s,
-		endpoint: ep,
-		pump:     pump,
-	}, nil
+	gs.pump = pump
+	return gs, nil
 }
 
-func injectIPv4Packet(ep *channel.Endpoint, raw []byte) {
-	if ep == nil || len(raw) < ipv4MinHeaderSize {
+func (g *gVisorPacketStack) injectInboundIPv4(raw []byte) {
+	if len(raw) < ipv4MinHeaderSize {
+		return
+	}
+	g.injectMu.RLock()
+	if g.endpointClosed.Load() || g.endpoint == nil {
+		g.injectAfterClose.Add(1)
+		g.injectMu.RUnlock()
 		return
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(raw),
 	})
-	ep.InjectInbound(ipv4.ProtocolNumber, pkt)
+	g.endpoint.InjectInbound(ipv4.ProtocolNumber, pkt)
 	pkt.DecRef()
+	hook := g.onInjectedHook
+	g.injectMu.RUnlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+func (g *gVisorPacketStack) closeEndpoint() {
+	g.closeEndpointOnce.Do(func() {
+		g.injectMu.Lock()
+		g.endpointClosed.Store(true)
+		if g.endpoint != nil {
+			// Release all pending outbound PacketBuffer references before closing.
+			for {
+				pkt := g.endpoint.Read()
+				if pkt == nil {
+					break
+				}
+				pkt.DecRef()
+				g.drainedOutboundCount.Add(1)
+			}
+			g.endpoint.Close()
+			g.endpointCloseCount.Add(1)
+		}
+		g.injectMu.Unlock()
+	})
 }
 
 func (g *gVisorPacketStack) Start() error {
@@ -231,10 +275,7 @@ func (g *gVisorPacketStack) Stop() error {
 		if g.pump != nil {
 			g.pump.Stop()
 		}
-		if g.endpoint != nil {
-			_ = g.endpoint.Drain()
-			g.endpoint.Close()
-		}
+		g.closeEndpoint()
 		if g.netstack != nil {
 			g.netstack.Destroy()
 			g.netstack.Wait()
