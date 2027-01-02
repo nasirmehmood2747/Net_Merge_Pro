@@ -10,6 +10,7 @@ import (
 	"net"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -161,13 +162,23 @@ func TestGVisorTcpBidirectionalHalfCloseAndNetworkLoss(t *testing.T) {
 	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	serverPort, _ := strconv.Atoi(portStr)
 
+	// Use non-loopback RFC 5737 TEST-NET-2 IP on the gVisor TUN path (matching the
+	// UDP/DNS tests). gVisor drops packets with 127.0.0.0/8 destinations arriving on
+	// non-loopback NICs as martians; EffectiveDstIp rewrites the outbound socket
+	// target to the local loopback test server without weakening production routing.
+	const tcpVirtualDstIp = "198.51.100.20"
+	tcpVirtualDstAddr := tcpip.AddrFrom4([4]byte{198, 51, 100, 20})
+
 	tunFd, peerFd := makeDgramSocketPair(t)
 	var currentNet atomic.Value
 	currentNet.Store("net-wifi")
 	cb := &mockForwardCallback{
-		allocateFn: func(isTcp, isDns bool, _ string, _ int, _ string, _ int) (*FlowDecision, error) {
+		allocateFn: func(isTcp, isDns bool, _ string, _ int, dstIp string, _ int) (*FlowDecision, error) {
 			if !isTcp || isDns {
 				t.Errorf("expected TCP non-DNS AllocateFlow, got isTcp=%v isDns=%v", isTcp, isDns)
+			}
+			if dstIp != tcpVirtualDstIp {
+				t.Errorf("expected virtual dstIp=%s, got %s", tcpVirtualDstIp, dstIp)
 			}
 			return &FlowDecision{Allow: true, NetworkId: currentNet.Load().(string), EffectiveDstIp: "127.0.0.1"}, nil
 		},
@@ -193,10 +204,14 @@ func TestGVisorTcpBidirectionalHalfCloseAndNetworkLoss(t *testing.T) {
 	client := newGVisorClientStack(t, peerFd)
 
 	// 1. Bidirectional transfer + TCP half-close (CloseWrite sends FIN; server replies after EOF).
-	dstAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: uint16(serverPort)}
+	dstAddr := tcpip.FullAddress{NIC: 1, Addr: tcpVirtualDstAddr, Port: uint16(serverPort)}
 	conn, err := gonet.DialTCP(client.s, dstAddr, ipv4.ProtocolNumber)
 	if err != nil {
-		t.Fatalf("client DialTCP failed: %v", err)
+		cb.mu.Lock()
+		est, cls, fld := len(cb.established), len(cb.closed), len(cb.failed)
+		cb.mu.Unlock()
+		t.Fatalf("client DialTCP failed: %v (alloc=%d bind=%d est=%d closed=%d failed=%d)",
+			err, cb.allocCallCount.Load(), cb.bindCallCount.Load(), est, cls, fld)
 	}
 	payload := []byte("hello-b32-tcp-half-close")
 	if _, err := conn.Write(payload); err != nil {
@@ -245,7 +260,7 @@ func TestGVisorTcpBidirectionalHalfCloseAndNetworkLoss(t *testing.T) {
 	}()
 	_, holdPortStr, _ := net.SplitHostPort(holdLn.Addr().String())
 	holdPort, _ := strconv.Atoi(holdPortStr)
-	holdAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: uint16(holdPort)}
+	holdAddr := tcpip.FullAddress{NIC: 1, Addr: tcpVirtualDstAddr, Port: uint16(holdPort)}
 
 	pinnedConn, err := gonet.DialTCP(client.s, holdAddr, ipv4.ProtocolNumber)
 	if err != nil {
@@ -289,6 +304,14 @@ func TestGVisorTcpBidirectionalHalfCloseAndNetworkLoss(t *testing.T) {
 	client.Close()
 	_ = gs.Stop()
 
+	if got := sessions.TCPCount(); got != 0 {
+		t.Fatalf("expected 0 active TCP sessions after stop, got %d", got)
+	}
+	cb.mu.Lock()
+	t.Logf("TCP lifecycle diagnostics: alloc=%d bind=%d established=%d closed=%d failed=%d",
+		cb.allocCallCount.Load(), cb.bindCallCount.Load(), len(cb.established), len(cb.closed), len(cb.failed))
+	cb.mu.Unlock()
+
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for runtime.NumGoroutine() > goroutinesBefore+2 && time.Now().Before(deadline) {
 		runtime.Gosched()
@@ -308,6 +331,10 @@ func TestGVisorTcpConnectionRefusedAndMaxFlowSaturation(t *testing.T) {
 	closedPort, _ := strconv.Atoi(portStr)
 	_ = ln.Close()
 
+	// Non-loopback virtual IPv4 destination (rewritten to 127.0.0.1 via EffectiveDstIp)
+	// so gVisor does not drop the SYN as a loopback martian packet.
+	tcpVirtualDstAddr := tcpip.AddrFrom4([4]byte{198, 51, 100, 20})
+
 	tunFd, peerFd := makeDgramSocketPair(t)
 	cb := &mockForwardCallback{
 		allocateFn: func(bool, bool, string, int, string, int) (*FlowDecision, error) {
@@ -315,11 +342,12 @@ func TestGVisorTcpConnectionRefusedAndMaxFlowSaturation(t *testing.T) {
 		},
 	}
 	metrics := &MetricsCollector{}
+	sessions := newSessionRegistry()
 	cfg := defaultForwarderConfig()
 	cfg.tcpDialTimeout = 500 * time.Millisecond
 	cfg.maxTcpFlows = 1
 
-	ps, err := newGVisorPacketStackWithConfig(*DefaultEngineConfig(tunFd), cb, metrics, newSessionRegistry(), newPolicyStore(), cfg)
+	ps, err := newGVisorPacketStackWithConfig(*DefaultEngineConfig(tunFd), cb, metrics, sessions, newPolicyStore(), cfg)
 	if err != nil {
 		t.Fatalf("newGVisorPacketStackWithConfig failed: %v", err)
 	}
@@ -330,16 +358,39 @@ func TestGVisorTcpConnectionRefusedAndMaxFlowSaturation(t *testing.T) {
 	defer func() { _ = gs.Stop() }()
 
 	client := newGVisorClientStack(t, peerFd)
-	dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: uint16(closedPort)}
+	dst := tcpip.FullAddress{NIC: 1, Addr: tcpVirtualDstAddr, Port: uint16(closedPort)}
 	conn, err := gonet.DialTCP(client.s, dst, ipv4.ProtocolNumber)
 	if err == nil {
 		_ = conn.Close()
 		t.Fatalf("expected connection refused for closed local port")
 	}
+	if strings.Contains(strings.ToLower(err.Error()), "timed out") {
+		t.Fatalf("expected immediate TCP reset/refused, got timeout: %v", err)
+	}
 	waitForCondition(t, 2*time.Second, "TCP connect failure callback", func() bool {
 		cb.mu.Lock()
 		defer cb.mu.Unlock()
 		return len(cb.failed) >= 1
+	})
+	cb.mu.Lock()
+	if len(cb.failed) != 1 || cb.failed[0].stage != "connect" {
+		gotFailed := append([]flowFailedEvent(nil), cb.failed...)
+		cb.mu.Unlock()
+		t.Fatalf("expected exactly one connect failure callback, got %+v", gotFailed)
+	}
+	if len(cb.established) != 0 {
+		gotEst := append([]string(nil), cb.established...)
+		cb.mu.Unlock()
+		t.Fatalf("refused flow must not emit OnFlowEstablished, got %+v", gotEst)
+	}
+	cb.mu.Unlock()
+	if cb.allocCallCount.Load() != 1 || cb.bindCallCount.Load() != 1 {
+		t.Fatalf("expected alloc=1 bind=1 for refused flow, got alloc=%d bind=%d",
+			cb.allocCallCount.Load(), cb.bindCallCount.Load())
+	}
+	// Wait for deferred releaseSlot() after RST so the next dial starts cleanly.
+	waitForCondition(t, 2*time.Second, "TCP slot released after refused flow", func() bool {
+		return gs.tcpFwd.activeSlots.Load() == 0 && sessions.TCPCount() == 0
 	})
 
 	// Saturation test: occupy the sole TCP slot, verify a second flow is dropped.
@@ -362,13 +413,16 @@ func TestGVisorTcpConnectionRefusedAndMaxFlowSaturation(t *testing.T) {
 	}()
 	_, holdPortStr, _ := net.SplitHostPort(holdLn.Addr().String())
 	holdPort, _ := strconv.Atoi(holdPortStr)
-	holdDst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: uint16(holdPort)}
+	holdDst := tcpip.FullAddress{NIC: 1, Addr: tcpVirtualDstAddr, Port: uint16(holdPort)}
 
 	c1, err := gonet.DialTCP(client.s, holdDst, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatalf("first flow DialTCP failed: %v", err)
 	}
 	defer c1.Close()
+	waitForCondition(t, 2*time.Second, "first TCP session active", func() bool {
+		return sessions.TCPCount() == 1
+	})
 
 	// Second flow exceeds maxTcpFlows=1 and must be RST/dropped.
 	c2, err := gonet.DialTCP(client.s, holdDst, ipv4.ProtocolNumber)
@@ -379,6 +433,10 @@ func TestGVisorTcpConnectionRefusedAndMaxFlowSaturation(t *testing.T) {
 	if metrics.Snapshot().PacketsDropped < 1 {
 		t.Fatalf("expected PacketsDropped >= 1 on TCP flow saturation")
 	}
+	cb.mu.Lock()
+	t.Logf("TCP refused/saturation diagnostics: alloc=%d bind=%d established=%d failed=%d dropped=%d",
+		cb.allocCallCount.Load(), cb.bindCallCount.Load(), len(cb.established), len(cb.failed), metrics.Snapshot().PacketsDropped)
+	cb.mu.Unlock()
 }
 
 func TestGVisorUdpForwardingIdleExpiryAndDnsTransactionMatching(t *testing.T) {
