@@ -115,7 +115,13 @@ func (f *udpForwarder) updateActiveCounts() {
 	f.metrics.SetActiveCounts(tcpCount, udpCount)
 }
 
-func (f *udpForwarder) handleRequest(r *udp.ForwarderRequest) bool {
+// handleRequest adapts the internal acceptRequest decision to the
+// func(*udp.ForwarderRequest) signature required by gVisor's udp.NewForwarder.
+func (f *udpForwarder) handleRequest(r *udp.ForwarderRequest) {
+	_ = f.acceptRequest(r)
+}
+
+func (f *udpForwarder) acceptRequest(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	srcIp := id.RemoteAddress.String()
 	srcPort := int(id.RemotePort)
@@ -150,6 +156,10 @@ func (f *udpForwarder) handleRequest(r *udp.ForwarderRequest) bool {
 	if terr != nil {
 		f.releaseSlot()
 		f.acceptMu.RUnlock()
+		if f.metrics != nil {
+			f.metrics.packetsDropped.Add(1)
+		}
+		safeOnFlowFailed(f.cb, "", "accept", terr.String())
 		return false
 	}
 	f.wg.Add(1)
