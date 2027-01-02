@@ -1,9 +1,11 @@
-# NetMergePro Native Engine — `go/netmergeengine` (Phase A1.4 Foundation — API Contract v1.0.0 Frozen)
+# NetMergePro Native Engine — `go/netmergeengine` (Phase B3.2 — API Contract v1.0.0 Frozen)
 
-> **Status:** Phase A1.4 foundation only (API Contract `1.0.0` frozen). **Real VPN packet forwarding, TCP/UDP forwarding, DNS handling, multi-network routing, and single-flow bonding are NOT implemented.**
-> `gvisor_deps.go` contains blank compile-only imports behind `//go:build gvisor`; no gVisor packages are linked into default Android AARs yet.
-> The existing pure-Kotlin engine (`VpnForwardingEngine`) remains the active production engine in `com.nextgenfix.netmergepro`.
-> No `.aar` or `.so` artifact has been added to `app/libs/`.
+> **Phase Separation & Honest Status:**
+> - **Phase A1.4 (Foundation, legacy AARs in `app/libs/`):** Frozen Java API Contract `1.0.0`, built **without** `-tags gvisor`. The Kotlin engine (`VpnForwardingEngine`) remains the active production engine in `com.nextgenfix.netmergepro`, and release builds keep `GO_ENGINE_ENABLED=false`.
+> - **Phase B3.1.1 (TUN Lifecycle Hardening — CI passed per user report):** `tun_pump.go` + `stack_gvisor.go` with single `unix.Dup()`, no shared `O_NONBLOCK` mutation, single `ep.Close()` via `sync.Once`, outbound drain-before-close, `InjectInbound` shutdown guard, and deterministic stress tests.
+> - **Phase B3.2 (IPv4 TCP/UDP/DNS Forwarding — source implemented, CI & physical-device verification pending):** `dns_udp.go`, `dialer.go`, `forwarder_tcp.go`, `forwarder_udp.go` wired into `stack_gvisor.go` (`//go:build gvisor && unix`). Supports IPv4-only TCP forwarding (with half-close), UDP forwarding (with idle expiry), DNS-over-UDP (strict TxID matching, timeout/retry limits, zero fabricated responses), and `HostCallback.ProtectAndBind` protect-before-bind with single `ErrCodeNoNetwork` reallocation.
+> - **Not Implemented:** IPv6, ICMP forwarding, DoT, DoH, single-flow bonding, and live Kotlin production routing cutover.
+> - **Verification Separation:** Local container has no Go/NDK toolchain; loopback unit/race tests, CI AAR builds, and physical-device validation remain **distinct** milestones. Do **not** replace `app/libs/` AARs until B3.2 CI and review succeed.
 
 See [`API_CONTRACT.md`](API_CONTRACT.md), [`DEPENDENCIES.md`](DEPENDENCIES.md), and [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md).
 

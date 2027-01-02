@@ -25,11 +25,11 @@ const (
 	tcpBufMinBytes      = 4 * 1024
 	tcpBufDefaultBytes  = 64 * 1024
 	tcpBufMaxBytes      = 1024 * 1024
-	b31EnginePhaseLabel = "Phase B3.1 (gVisor IPv4 Stack Core & TUN Pump — Forwarding Pending B3.2)"
-	b31StackBackend     = "gvisor-netstack-core"
+	b32EnginePhaseLabel = "Phase B3.2 (gVisor IPv4 TCP/UDP/DNS Forwarding — Pending CI & Device Verification)"
+	b32StackBackend     = "gvisor-netstack-tcp-udp-dns"
 )
 
-var errIpv6OnlyNotSupported = errors.New("IPv6-only mode is not supported in Phase B3.1; enable IPv4")
+var errIpv6OnlyNotSupported = errors.New("IPv6-only mode is not supported in Phase B3.2; enable IPv4")
 
 func defaultPacketStackFactory() PacketStackFactory {
 	return newGVisorPacketStack
@@ -38,9 +38,9 @@ func defaultPacketStackFactory() PacketStackFactory {
 func buildEngineInfo() EngineInfo {
 	return EngineInfo{
 		Version:               PhaseVersion,
-		Phase:                 b31EnginePhaseLabel,
-		StackBackend:          b31StackBackend,
-		ForwardingImplemented: false, // Phase B3.1 builds stack core & TUN pump only; TCP/UDP forwarders land in B3.2.
+		Phase:                 b32EnginePhaseLabel,
+		StackBackend:          b32StackBackend,
+		ForwardingImplemented: true,  // Phase B3.2 wires real IPv4 TCP, UDP, and DNS-over-UDP forwarders.
 		SupportsIpv6:          false, // Strictly IPv4-only until end-to-end IPv6 routing & DNS are implemented.
 		DefaultMtu:            DefaultMTU,
 		Requires16KbAlignment: true,
@@ -48,11 +48,8 @@ func buildEngineInfo() EngineInfo {
 	}
 }
 
-// gVisorPacketStack owns an IPv4-only gVisor stack.Stack, a bounded channel.Endpoint,
-// and a tunPump operating on a duplicated copy of EngineConfig.TunFd.
-//
-// In Phase B3.1, TCP/UDP forwarding handlers are intentionally not wired yet, so
-// IsForwardingImplemented() strictly returns false.
+// gVisorPacketStack owns an IPv4-only gVisor stack.Stack, TCP/UDP/DNS forwarders,
+// a bounded channel.Endpoint, and a tunPump operating on a duplicated EngineConfig.TunFd.
 type gVisorPacketStack struct {
 	cfg      EngineConfig
 	cb       HostCallback
@@ -60,9 +57,13 @@ type gVisorPacketStack struct {
 	sessions *SessionRegistry
 	policy   *PolicyStore
 
-	netstack *stack.Stack
-	endpoint *channel.Endpoint
-	pump     *tunPump
+	netstack  *stack.Stack
+	endpoint  *channel.Endpoint
+	pump      *tunPump
+	tcpFwd    *tcpForwarder
+	udpFwd    *udpForwarder
+	fwdCtx    context.Context
+	fwdCancel context.CancelFunc
 
 	mu       sync.Mutex
 	started  bool
@@ -85,6 +86,17 @@ func newGVisorPacketStack(
 	sessions *SessionRegistry,
 	policy *PolicyStore,
 ) (PacketStack, error) {
+	return newGVisorPacketStackWithConfig(config, callback, metrics, sessions, policy, defaultForwarderConfig())
+}
+
+func newGVisorPacketStackWithConfig(
+	config EngineConfig,
+	callback HostCallback,
+	metrics *MetricsCollector,
+	sessions *SessionRegistry,
+	policy *PolicyStore,
+	fwdCfg forwarderConfig,
+) (PacketStack, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -92,7 +104,7 @@ func newGVisorPacketStack(
 		return nil, errIpv6OnlyNotSupported
 	}
 	if config.EnableIpv6 {
-		safeLog(callback, "W", "IPv6 requested but unsupported in Phase B3.1; operating strictly in IPv4-only mode")
+		safeLog(callback, "W", "IPv6 requested but unsupported in Phase B3.2; operating strictly in IPv4-only mode")
 	}
 
 	// Strictly IPv4-only network protocol registration; IPv6 is intentionally excluded.
@@ -153,14 +165,24 @@ func newGVisorPacketStack(
 		},
 	})
 
+	fwdCtx, fwdCancel := context.WithCancel(context.Background())
+	tcpFwd := newTcpForwarder(s, fwdCtx, callback, metrics, sessions, policy, fwdCfg)
+	udpFwd := newUdpForwarder(s, fwdCtx, callback, metrics, sessions, policy, fwdCfg)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+
 	gs := &gVisorPacketStack{
-		cfg:      config,
-		cb:       callback,
-		metrics:  metrics,
-		sessions: sessions,
-		policy:   policy,
-		netstack: s,
-		endpoint: ep,
+		cfg:       config,
+		cb:        callback,
+		metrics:   metrics,
+		sessions:  sessions,
+		policy:    policy,
+		netstack:  s,
+		endpoint:  ep,
+		tcpFwd:    tcpFwd,
+		udpFwd:    udpFwd,
+		fwdCtx:    fwdCtx,
+		fwdCancel: fwdCancel,
 	}
 
 	pump, err := newTunPump(config.TunFd, tunPumpConfig{
@@ -194,6 +216,11 @@ func newGVisorPacketStack(
 		},
 	})
 	if err != nil {
+		gs.tcpFwd.BeginStop()
+		gs.udpFwd.BeginStop()
+		gs.fwdCancel()
+		gs.tcpFwd.Wait()
+		gs.udpFwd.Wait()
 		gs.closeEndpoint()
 		s.Destroy()
 		s.Wait()
@@ -272,10 +299,34 @@ func (g *gVisorPacketStack) Stop() error {
 		g.stopped = true
 		g.mu.Unlock()
 
+		// 1. Stop accepting new flows and cancel all in-flight dials.
+		if g.tcpFwd != nil {
+			g.tcpFwd.BeginStop()
+		}
+		if g.udpFwd != nil {
+			g.udpFwd.BeginStop()
+		}
+		if g.fwdCancel != nil {
+			g.fwdCancel()
+		}
+		// 2. Close active client/upstream sockets immediately so blocked reads/writes unblock.
+		if g.sessions != nil {
+			g.sessions.CloseAll()
+		}
+		// 3. Stop TUN pump workers (readLoop, injectLoop, writeLoop) and close dupFd.
 		if g.pump != nil {
 			g.pump.Stop()
 		}
+		// 4. Wait for all TCP, UDP, and DNS flow workers to exit completely.
+		if g.tcpFwd != nil {
+			g.tcpFwd.Wait()
+		}
+		if g.udpFwd != nil {
+			g.udpFwd.Wait()
+		}
+		// 5. Drain pending outbound PacketBuffers and close channel.Endpoint strictly once.
 		g.closeEndpoint()
+		// 6. Destroy netstack only after every pump and forwarding worker has exited.
 		if g.netstack != nil {
 			g.netstack.Destroy()
 			g.netstack.Wait()
@@ -301,8 +352,8 @@ func (g *gVisorPacketStack) CloseSessionById(sessionId string) bool {
 	return g.sessions.CloseById(sessionId)
 }
 
-// IsForwardingImplemented strictly returns false in Phase B3.1 because TCP and UDP
-// transport forwarders are intentionally deferred to Phase B3.2.
+// IsForwardingImplemented returns true for the gVisor-tagged Phase B3.2 build
+// because IPv4 TCP, UDP, and DNS-over-UDP forwarding handlers are wired.
 func (g *gVisorPacketStack) IsForwardingImplemented() bool {
-	return false
+	return true
 }

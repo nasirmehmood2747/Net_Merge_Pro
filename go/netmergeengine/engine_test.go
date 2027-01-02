@@ -220,11 +220,11 @@ func TestDefaultPhaseA1EngineReportsHonestUnimplementedState(t *testing.T) {
 	if err := json.Unmarshal([]byte(GetEngineInfo()), &info); err != nil {
 		t.Fatalf("invalid engine info JSON: %v", err)
 	}
-	if info.ForwardingImplemented {
-		t.Fatalf("EngineInfo must honestly report ForwardingImplemented=false in Phase A1.4 / B3.1")
+	if info.ForwardingImplemented != isGVisorBuild {
+		t.Fatalf("expected ForwardingImplemented=%v for isGVisorBuild=%v, got %v", isGVisorBuild, isGVisorBuild, info.ForwardingImplemented)
 	}
 	if info.SupportsIpv6 {
-		t.Fatalf("EngineInfo must honestly report SupportsIpv6=false in Phase B3.1")
+		t.Fatalf("EngineInfo must honestly report SupportsIpv6=false (IPv4-only)")
 	}
 	if info.ApplicationIdTarget != "com.nextgenfix.netmergepro" {
 		t.Fatalf("unexpected applicationIdTarget: %s", info.ApplicationIdTarget)

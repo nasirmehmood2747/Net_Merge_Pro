@@ -1,4 +1,4 @@
-# Dependencies, Licensing & Toolchain Manifest — `go/netmergeengine` (Phase A1.4)
+# Dependencies, Licensing & Toolchain Manifest — `go/netmergeengine` (Phase B3.2)
 
 All dependencies are legitimate open-source projects. **No source code or binaries from `org.netmerge.android` are copied or referenced.**
 
@@ -7,7 +7,8 @@ All dependencies are legitimate open-source projects. **No source code or binari
 | Module | Pinned Version | Commit SHA | License | Source | Linked into Android `libgojni.so`? |
 | --- | --- | --- | --- | --- | --- |
 | `golang.org/x/mobile` | `v0.0.0-20260209203831-923679eb55af` | `923679eb55af436ea90c5ce1fb55abc7f7cdb0d7` | BSD-3-Clause | `go.googlesource.com/mobile` (`github.com/golang/mobile`) | **Build/bind-time tool only** (`tools.go` uses `//go:build tools`). `cmd/gobind` generates and bundles `Seq.java` / `seq_android.{c,go,h}` JNI bridge glue into the AAR. |
-| `gvisor.dev/gvisor` | `v0.0.0-20250503011706-39ed1f5ac29c` | `39ed1f5ac29cb9a2d99d41502de53b8f0e2d19b6` | Apache-2.0 | `github.com/google/gvisor` | **NO — Compile-only anchor.** Blank-imported strictly behind `//go:build gvisor` in `gvisor_deps.go`. `gomobile bind` runs **without** `-tags gvisor`, so **zero gVisor packages are linked into the Phase A1.4 AARs** and gVisor provides **no active packet forwarding** yet. |
+| `golang.org/x/sys` | `v0.41.0` | *(tagged release)* | BSD-3-Clause | `go.googlesource.com/sys` | **YES** — used by `tun_pump.go` for `unix.Dup`, `unix.Pipe2`, `unix.Poll`, and `unix.CloseOnExec`. |
+| `gvisor.dev/gvisor` | `v0.0.0-20250503011706-39ed1f5ac29c` | `39ed1f5ac29cb9a2d99d41502de53b8f0e2d19b6` | Apache-2.0 | `github.com/google/gvisor` | **YES in Phase B3.1.1 / B3.2 (`GO_TAGS=gvisor`) AARs.** Legacy **Phase A1.4** AARs in `app/libs/` were built **without** `-tags gvisor` and excluded gVisor; B3.1.1 and B3.2 CI builds pass `-tags gvisor` and link gVisor (`stack`, `channel`, `ipv4`, `tcp`, `udp`, `gonet`, `waiter`) directly into `libgojni.so`. |
 
 - **Evaluated & Deferred:** `github.com/xjasonlyu/tun2socks/v2` (MIT) is intentionally **not** added to `go.mod`.
 - **No `@latest` in executable code:** Every dependency and tool install uses a pinned version or 40-char commit SHA.
@@ -21,11 +22,11 @@ Because `go` is not installed in this cloud editing container, the complete tran
 ```
 
 Outputs uploaded in CI artifacts:
-- `ci-diagnostics/dependency-report.txt` (summary table: direct + transitive module, version, indirect flag, detected license, default-build linkage status, and `libgojni.so` check proving `gvisor.dev/gvisor` is absent from default AARs)
+- `ci-diagnostics/dependency-report.txt` (summary table: direct + transitive module, version, indirect flag, detected license, build-tag linkage status, and `libgojni.so` check)
 - `ci-diagnostics/go-modules.txt` and `ci-diagnostics/go-modules.json`
 - `ci-diagnostics/deps-default.txt`, `ci-diagnostics/deps-gvisor.txt`, `ci-diagnostics/deps-tools.txt`
 
-*(Note: `go/netmergeengine/go.sum` is not committed in this container because `go` is unavailable here. Once downloaded from the CI artifact and committed to the repository, CI automatically enforces non-mutating `go mod verify` + `go mod tidy -diff`.)*
+*(Note: `go/netmergeengine/go.sum` is committed in the repository, so CI enforces non-mutating `go mod verify` and `go mod tidy -diff`.)*
 
 ## 3. Pinned Build Toolchain & CI Actions
 

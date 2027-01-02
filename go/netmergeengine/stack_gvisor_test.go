@@ -25,13 +25,13 @@ func TestGVisorStackCoreLifecycleAndEngineInfo(t *testing.T) {
 	if err := json.Unmarshal([]byte(GetEngineInfo()), &info); err != nil {
 		t.Fatalf("invalid GetEngineInfo JSON: %v", err)
 	}
-	if info.ForwardingImplemented {
-		t.Fatalf("Phase B3.1 must report ForwardingImplemented=false")
+	if !info.ForwardingImplemented {
+		t.Fatalf("Phase B3.2 gVisor build must report ForwardingImplemented=true")
 	}
 	if info.SupportsIpv6 {
-		t.Fatalf("Phase B3.1 must report SupportsIpv6=false")
+		t.Fatalf("Phase B3.2 must still report SupportsIpv6=false (IPv4-only)")
 	}
-	if info.StackBackend != b31StackBackend {
+	if info.StackBackend != b32StackBackend {
 		t.Fatalf("unexpected stackBackend: %s", info.StackBackend)
 	}
 
@@ -68,8 +68,8 @@ func TestGVisorStackCoreLifecycleAndEngineInfo(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if snap.ForwardingImplemented {
-		t.Fatalf("metrics must report ForwardingImplemented=false in Phase B3.1")
+	if !snap.ForwardingImplemented {
+		t.Fatalf("metrics must report ForwardingImplemented=true in Phase B3.2 gVisor build")
 	}
 	if snap.Ipv4PacketsReceived < 1 || snap.Ipv6PacketsReceived < 1 || snap.PacketsDropped < 1 {
 		t.Fatalf("expected IPv4 injected and IPv6 dropped, got %+v", snap)
@@ -114,8 +114,8 @@ func TestGVisorStackOutboundPacketRetrievalAndIpv6OnlyRejection(t *testing.T) {
 		t.Fatalf("newGVisorPacketStack failed: %v", err)
 	}
 	gs := ps.(*gVisorPacketStack)
-	if gs.IsForwardingImplemented() {
-		t.Fatalf("IsForwardingImplemented must stay false in Phase B3.1")
+	if !gs.IsForwardingImplemented() {
+		t.Fatalf("IsForwardingImplemented must be true in Phase B3.2 gVisor build")
 	}
 	if err := gs.Start(); err != nil {
 		t.Fatalf("gs.Start failed: %v", err)
@@ -282,8 +282,8 @@ func TestGVisorStackContinuousInjectInboundAndConcurrentStop(t *testing.T) {
 		if gs.pump.dupClosedCount.Load() != 1 {
 			t.Fatalf("cycle %d expected dupFd closed once, got %d", cycle, gs.pump.dupClosedCount.Load())
 		}
-		if gs.IsForwardingImplemented() {
-			t.Fatalf("cycle %d ForwardingImplemented must remain false in Phase B3.1.1", cycle)
+		if !gs.IsForwardingImplemented() {
+			t.Fatalf("cycle %d ForwardingImplemented must be true in Phase B3.2 gVisor build", cycle)
 		}
 		if snap := metrics.Snapshot(); snap.EngineErrors != 0 {
 			t.Fatalf("cycle %d unexpected recovered engine errors: %d", cycle, snap.EngineErrors)

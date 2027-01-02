@@ -1,4 +1,4 @@
-name: Build Go NetMerge Engine (Phase B3.1.1 — TUN Lifecycle Hardening)
+name: Build Go NetMerge Engine (Phase B3.2 — IPv4 TCP/UDP/DNS Forwarding)
 
 on:
   workflow_dispatch:
@@ -126,11 +126,17 @@ jobs:
           set -euo pipefail
           go test -race -v ./... 2>&1 | tee ci-diagnostics/go-test-race.log
 
-      - name: Run go test -race -tags gvisor (Phase B3.1 stack core)
+      - name: Run go test -tags=gvisor (Phase B3.2 TCP/UDP/DNS forwarding)
         shell: bash
         run: |
           set -euo pipefail
-          go test -race -tags gvisor -v ./... 2>&1 | tee ci-diagnostics/go-test-race-gvisor.log
+          go test -tags=gvisor -v ./... 2>&1 | tee ci-diagnostics/go-test-gvisor.log
+
+      - name: Run go test -race -tags=gvisor (Phase B3.2 forwarding & lifecycle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -tags=gvisor -v ./... 2>&1 | tee ci-diagnostics/go-test-race-gvisor.log
 
       - name: Run go vet (default + -tags gvisor)
         shell: bash
@@ -206,22 +212,22 @@ jobs:
           cat dist/SHA256SUMS.txt | tee -a ci-diagnostics/verified-summary.txt
           (cd dist && sha256sum -c SHA256SUMS.txt) | tee -a ci-diagnostics/verified-summary.txt
 
-      - name: Upload diagnostic logs and recovered go.sum (always, NOT verified AARs)
+      - name: Upload diagnostic logs and go.sum (always, NOT verified AARs)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-b3.1.1-diagnostics
+          name: netmergeengine-phase-b3.2-diagnostics
           if-no-files-found: warn
           path: |
             go/netmergeengine/go.sum
             go/netmergeengine/go.mod
             go/netmergeengine/ci-diagnostics/
 
-      - name: Upload verified Phase B3.1.1 release artifacts (only on full success)
+      - name: Upload verified Phase B3.2 release artifacts (only on full success)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: netmergeengine-phase-b3.1.1-artifacts
+          name: netmergeengine-phase-b3.2-artifacts
           if-no-files-found: error
           path: |
             go/netmergeengine/dist/netmergeengine-arm64-v8a.aar

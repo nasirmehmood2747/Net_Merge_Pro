@@ -299,6 +299,12 @@ func (p *tunPump) handleInboundPacket(raw []byte) {
 		}
 		if p.metrics != nil {
 			p.metrics.ipv4PacketsReceived.Add(1)
+			switch raw[9] {
+			case 6:
+				p.metrics.tcpPacketsReceived.Add(1)
+			case 17:
+				p.metrics.udpPacketsReceived.Add(1)
+			}
 		}
 		pktCopy := make([]byte, len(raw))
 		copy(pktCopy, raw)

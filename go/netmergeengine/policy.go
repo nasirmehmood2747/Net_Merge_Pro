@@ -264,3 +264,36 @@ func (s *PolicyStore) Clear() {
 	s.policy = DefaultNetworkPolicy()
 	s.mu.Unlock()
 }
+
+// lookupNetwork returns a copy of the descriptor for networkId if configured in PolicyStore.
+// Unexported to preserve the frozen Java API contract v1.0.0.
+func (s *PolicyStore) lookupNetwork(networkId string) (NetworkDescriptor, bool) {
+	if s == nil || networkId == "" {
+		return NetworkDescriptor{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range s.networks {
+		if n.NetworkId == networkId {
+			cp := n
+			if len(n.Ipv4DnsServers) > 0 {
+				cp.Ipv4DnsServers = append([]string(nil), n.Ipv4DnsServers...)
+			}
+			if len(n.Ipv6DnsServers) > 0 {
+				cp.Ipv6DnsServers = append([]string(nil), n.Ipv6DnsServers...)
+			}
+			return cp, true
+		}
+	}
+	return NetworkDescriptor{}, false
+}
+
+// ipv4DnsServersForNetwork returns a copy of configured IPv4 DNS server strings for networkId.
+// Unexported to preserve the frozen Java API contract v1.0.0.
+func (s *PolicyStore) ipv4DnsServersForNetwork(networkId string) []string {
+	n, ok := s.lookupNetwork(networkId)
+	if !ok || len(n.Ipv4DnsServers) == 0 {
+		return nil
+	}
+	return n.Ipv4DnsServers
+}

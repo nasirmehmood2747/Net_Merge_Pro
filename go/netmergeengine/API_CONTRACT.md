@@ -1,8 +1,8 @@
 # Frozen Gomobile Java API Contract — `go/netmergeengine` (Phase A1.4, Contract v1.0.0)
 
-> **API Contract Version:** `1.0.0` (FROZEN)
+> **API Contract Version:** `1.0.0` (FROZEN — unchanged across Phase A1.4, B3.1.1, and B3.2)
 > **Module `PhaseVersion`:** `phase-a1.4-foundation-1.0.0`
-> **Implementation Status:** Foundation only. Real gVisor packet forwarding, TCP/UDP forwarding, DNS rewriting, multi-network routing, and single-flow bonding are **NOT implemented yet**.
+> **Implementation Status:** Phase B3.2 (`//go:build gvisor && unix`) implements IPv4-only TCP, UDP, and DNS-over-UDP forwarding on top of the Phase B3.1.1 hardened TUN pump. Default non-tagged builds (`//go:build !gvisor`) keep the Phase A1.4 stub (`ForwardingImplemented=false`). IPv6, ICMP, DoT, DoH, single-flow bonding, Kotlin production wiring, and physical-device verification of B3.2 remain **NOT implemented/pending**.
 > **Change Control:** Any incompatible change to a required Java class, public method signature, JSON schema field, error code, or allowlisted skip fails `scripts/validate_java_api.sh` in CI and requires an explicit contract version bump across `API_CONTRACT.md`, `contracts.go`, and `scripts/validate_java_api.sh`.
 
 ---
